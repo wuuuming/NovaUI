@@ -19,9 +19,18 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::UI::Controls::{
+    SetWindowFeedbackSetting, FEEDBACK_TOUCH_CONTACTVISUALIZATION, FEEDBACK_TOUCH_DOUBLETAP,
+    FEEDBACK_TOUCH_PRESSANDHOLD, FEEDBACK_TOUCH_RIGHTTAP, FEEDBACK_TOUCH_TAP,
+};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::Pointer::{
+    GetPointerInfo, GetPointerInfoHistory, GetPointerType, SkipPointerFrameMessages, POINTER_FLAG_CANCELED,
+    POINTER_INFO,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -69,10 +78,17 @@ thread_local! {
     static RUNNER: RefCell<Option<Runner>> = const { RefCell::new(None) };
     static MIN_SIZE: RefCell<(i32, i32)> = const { RefCell::new((320, 200)) };
     static RELEASING_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Host start Instant paired with its QPC counter and QPC frequency (`pointer_time`).
+    static CLOCK: Cell<Option<(Instant, i64, f64)>> = const { Cell::new(None) };
 }
 
 enum Msg {
     In(Input),
+    TouchSample {
+        id: u64,
+        y: f32,
+        at: f64,
+    },
     Size(i32, i32, u32),
     Dpi,
     DisplayChanged,
@@ -150,6 +166,128 @@ thread_local! {
     /// The pointer's leaving is tracked (`TrackMouseEvent`), over the client and the caption.
     static TRACKING: Cell<bool> = const { Cell::new(false) };
     static NC_TRACKING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Turns off Windows' built-in visual contact circles and press-and-hold ring on `hwnd` so raw
+/// `WM_POINTER*` touch contacts arrive with zero OS gesture hold latency or DWM overlay work.
+pub(super) fn disable_touch_feedback(hwnd: HWND) {
+    let off = FALSE;
+    let sz = std::mem::size_of::<BOOL>() as u32;
+    for fb in [
+        FEEDBACK_TOUCH_CONTACTVISUALIZATION,
+        FEEDBACK_TOUCH_TAP,
+        FEEDBACK_TOUCH_DOUBLETAP,
+        FEEDBACK_TOUCH_PRESSANDHOLD,
+        FEEDBACK_TOUCH_RIGHTTAP,
+    ] {
+        // SAFETY: `hwnd` is our window on this thread and `off` is a live 4-byte `BOOL`.
+        unsafe {
+            let _ = SetWindowFeedbackSetting(hwnd, fb, 0, sz, Some(&off as *const BOOL as *const _));
+        }
+    }
+}
+
+fn init_clock(t0: Instant) {
+    let (mut qpc, mut freq) = (0i64, 0i64);
+    // SAFETY: live stack `i64`s written by the kernel's QPC queries.
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut qpc);
+        let _ = QueryPerformanceFrequency(&mut freq);
+    }
+    CLOCK.with(|c| c.set(Some((t0, qpc, freq.max(1) as f64))));
+}
+
+fn is_touch_pointer(pointer_id: u32) -> bool {
+    let mut ty = POINTER_INPUT_TYPE::default();
+    // SAFETY: `ty` is a live local written by `GetPointerType`.
+    unsafe { GetPointerType(pointer_id, &mut ty) }.is_ok() && ty == PT_TOUCH
+}
+
+fn pointer_client_xy(hwnd: HWND, pi: &POINTER_INFO) -> (f32, f32) {
+    let raw = pi.ptPixelLocationRaw;
+    let mut pt = if raw.x != 0 || raw.y != 0 || (pi.ptPixelLocation.x == 0 && pi.ptPixelLocation.y == 0) {
+        raw
+    } else {
+        pi.ptPixelLocation
+    };
+    // SAFETY: `hwnd` is this window and `pt` is a live local POINT.
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    (pt.x as f32, pt.y as f32)
+}
+
+fn pointer_time(pi: &POINTER_INFO) -> f64 {
+    CLOCK.with(|c| match c.get() {
+        Some((_, qpc0, freq)) if pi.PerformanceCount != 0 && freq > 0.0 => {
+            (pi.PerformanceCount as i64 - qpc0).max(0) as f64 / freq
+        }
+        Some((t0, ..)) => t0.elapsed().as_secs_f64(),
+        None => 0.0,
+    })
+}
+
+fn handle_touch_pointer(hwnd: HWND, msg: u32, pointer_id: u32) {
+    let id = u64::from(pointer_id);
+    if msg == WM_POINTERCAPTURECHANGED {
+        push(Msg::In(Input::TouchCancel { id }));
+        return;
+    }
+    let mut pi = POINTER_INFO::default();
+    // SAFETY: `pi` is a live local written by `GetPointerInfo`.
+    if unsafe { GetPointerInfo(pointer_id, &mut pi) }.is_err() {
+        return;
+    }
+    if (pi.pointerFlags & POINTER_FLAG_CANCELED).0 != 0 {
+        push(Msg::In(Input::TouchCancel { id }));
+        return;
+    }
+    match msg {
+        WM_POINTERDOWN => {
+            let (x, y) = pointer_client_xy(hwnd, &pi);
+            let at = pointer_time(&pi);
+            push(Msg::In(Input::Mods(mods())));
+            push(Msg::In(Input::TouchDown { id, x, y, at }));
+        }
+        WM_POINTERUPDATE => {
+            let mut buf = [POINTER_INFO::default(); 16];
+            let mut count = (pi.historyCount as usize).clamp(1, 16) as u32;
+            // SAFETY: `buf` has 16 `POINTER_INFO` slots and `count <= 16`.
+            let got =
+                unsafe { GetPointerInfoHistory(pointer_id, &mut count, Some(buf.as_mut_ptr())) }.is_ok() && count >= 1;
+            if got {
+                let n = (count as usize).min(16);
+                // Windows returns history newest-first (`buf[0]` is latest): feed older samples
+                // in chronological order into the velocity ring, then emit one `TouchMove`.
+                for older in buf[1..n].iter().rev() {
+                    let (_, y) = pointer_client_xy(hwnd, older);
+                    push(Msg::TouchSample { id, y, at: pointer_time(older) });
+                }
+                let (x, y) = pointer_client_xy(hwnd, &buf[0]);
+                push(Msg::In(Input::TouchMove { id, x, y, at: pointer_time(&buf[0]) }));
+            } else {
+                let (x, y) = pointer_client_xy(hwnd, &pi);
+                push(Msg::In(Input::TouchMove { id, x, y, at: pointer_time(&pi) }));
+            }
+            // SAFETY: discards stale queued frame messages for this pointer in kernel space.
+            let _ = unsafe { SkipPointerFrameMessages(pointer_id) };
+        }
+        WM_POINTERUP => {
+            let (x, y) = pointer_client_xy(hwnd, &pi);
+            let at = pointer_time(&pi);
+            push(Msg::In(Input::TouchUp { id, x, y, at }));
+        }
+        _ => {}
+    }
+}
+
+fn has_later_touch_move(rest: &[Msg], id: u64) -> bool {
+    for m in rest {
+        match m {
+            Msg::In(Input::TouchMove { id: nid, .. }) if *nid == id => return true,
+            Msg::In(Input::TouchUp { id: nid, .. } | Input::TouchCancel { id: nid }) if *nid == id => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Asks for the pointer's leave message (`flags`: the client's or the caption's).
@@ -317,8 +455,43 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 push(Msg::In(Input::Leave));
             }
         }
-        // An overlay is never activated, not even by a press.
+        // An overlay is never activated, not even by a press or touch.
         WM_MOUSEACTIVATE if overlay::OVERLAY.with(Cell::get) => return LRESULT(MA_NOACTIVATE as isize),
+        WM_POINTERACTIVATE if overlay::OVERLAY.with(Cell::get) => return LRESULT(PA_NOACTIVATE as isize),
+        WM_NCPOINTERDOWN | WM_NCPOINTERUPDATE | WM_NCPOINTERUP => {
+            let pointer_id = (wp.0 & 0xffff) as u32;
+            let ht = ((wp.0 >> 16) & 0xffff) as u32;
+            if is_touch_pointer(pointer_id) {
+                if ht == HTMAXBUTTON {
+                    let mapped = match msg {
+                        WM_NCPOINTERDOWN => WM_POINTERDOWN,
+                        WM_NCPOINTERUPDATE => WM_POINTERUPDATE,
+                        _ => WM_POINTERUP,
+                    };
+                    handle_touch_pointer(hwnd, mapped, pointer_id);
+                    return LRESULT(0);
+                }
+                if msg == WM_NCPOINTERDOWN && ht == HTCAPTION {
+                    let mut pi = POINTER_INFO::default();
+                    // SAFETY: `pi` is a live local written by `GetPointerInfo`.
+                    if unsafe { GetPointerInfo(pointer_id, &mut pi) }.is_ok() {
+                        let (x, y) = pointer_client_xy(hwnd, &pi);
+                        let id = u64::from(pointer_id);
+                        push(Msg::In(Input::Mods(mods())));
+                        push(Msg::In(Input::TouchDown { id, x, y, at: pointer_time(&pi) }));
+                        push(Msg::In(Input::TouchCancel { id }));
+                        step_now();
+                    }
+                }
+            }
+        }
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+            let pointer_id = (wp.0 & 0xffff) as u32;
+            if is_touch_pointer(pointer_id) {
+                handle_touch_pointer(hwnd, msg, pointer_id);
+                return LRESULT(0);
+            }
+        }
         // A press on the caption is the app's first, an ordinary press (it closes a flyout,
         // drops focus), and is handled before Windows' move loop, which is modal and returns
         // on the release: a drag (snap included) or a plain click. The release is the app's
@@ -945,12 +1118,14 @@ fn host_loop(made: Made, make: impl FnOnce(&mut Ui) -> Box<dyn App>) -> Result<(
         ACCESS.with(|a| *a.borrow_mut() = Some((adapter, crate::access::Handler(shared.clone()))));
         crate::access::Bridge::new(shared, Box::new(UiaAccess), title)
     });
+    let t0 = Instant::now();
+    init_clock(t0);
     let mut host = Host {
         hwnd,
         be,
         backend,
         composition,
-        t0: Instant::now(),
+        t0,
         pending,
         placement: None,
         refresh_monitor: monitor_of(hwnd),
@@ -1236,6 +1411,7 @@ fn open_window(opts: &Options, composition: bool) -> Result<HWND, String> {
             cyBottomHeight: 0,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+        disable_touch_feedback(hwnd);
         DragAcceptFiles(hwnd, true);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         Ok(hwnd)
@@ -1279,8 +1455,16 @@ impl runner::Host for Host {
         let mut display_changed = false;
         let mut moved = false;
         let mut minimized_now = false;
-        for m in msgs {
-            match m {
+        let mut msgs = msgs;
+        for idx in 0..msgs.len() {
+            if let Msg::In(Input::TouchMove { id, y, at, .. }) = msgs[idx] {
+                if has_later_touch_move(&msgs[idx + 1..], id) {
+                    ui.touch_sample(id, y, at);
+                    continue;
+                }
+            }
+            match std::mem::replace(&mut msgs[idx], Msg::Paint) {
+                Msg::TouchSample { id, y, at } => ui.touch_sample(id, y, at),
                 Msg::In(i) => {
                     // Activated: the SDR white may have changed meanwhile (Settings sends nothing).
                     self.output_check |= !self.overlay && matches!(i, Input::Focus(true));

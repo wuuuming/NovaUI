@@ -262,6 +262,12 @@ impl Flyout {
         self.scroll.wheel(dy, ui.now, 0.0, reach, self.glide);
     }
 
+    /// Single-finger touch pan/fling on the flyout (`Event::Scroll`).
+    pub fn scroll(&mut self, ui: &mut Ui, host: Id, phase: crate::anim::Scroll) {
+        let reach = reach(ui, host);
+        self.scroll.touch(ui, phase, 0.0, reach);
+    }
+
     /// Scrolls so `row` stands inside it (the row the keys are on: a glide); `center`: in its
     /// middle at once (the chosen row of a list just opened).
     pub fn reveal(&mut self, ui: &mut Ui, host: Id, row: Id, center: bool) {
@@ -314,17 +320,23 @@ impl Flyout {
             }
         }
         let now = ui.now;
-        self.scroll.hold(0.0, reach(ui, id), now, self.glide);
+        let max = reach(ui, id);
+        if let Some(off) = self.rail.hold_step(now) {
+            self.scroll.jump(off.clamp(0.0, max));
+        }
+        self.scroll.hold(0.0, max, now, self.glide);
         let sy = self.scroll.at(now);
         if (ui.tree.el(id).scroll().1 - sy).abs() > 0.01 {
             ui.tree.set_scroll(id, 0.0, sy);
         }
         let opacity = ui.tree.el(id).visual().opacity;
         let wake = self.rail.sync(ui, parts, Range { viewport: view, content: total, offset: sy }, skin, up, opacity);
-        if self.scroll.done(now) {
-            wake
-        } else {
+        // The rail is a sibling of the popup: it does not inherit its entrance motion.
+        // Sample it again after the frame advances the host, including its final pose.
+        if !self.scroll.done(now) || (up && ui.tree.is_animating(id, crate::Prop::Opacity)) {
             Some(now)
+        } else {
+            wake
         }
     }
 
@@ -337,6 +349,10 @@ impl Flyout {
             Event::DragCancel { id } => (id, 0),
             Event::Wheel { id, dy } if id == root => {
                 self.wheel(ui, host, dy);
+                return true;
+            }
+            Event::Scroll { id, phase } if id == host || id == root => {
+                self.scroll(ui, host, phase);
                 return true;
             }
             _ => return false,

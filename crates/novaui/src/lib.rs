@@ -28,7 +28,7 @@ pub mod trace;
 mod vector;
 pub mod widgets;
 
-pub use anim::{Ease, Pose, Prop, Then};
+pub use anim::{Ease, Pose, Prop, Scroll, Then};
 pub use app::{Action, App, Event, FilePick, NcHit, Popup, Ui};
 pub use element::{Id, Listen, State, Tree};
 pub use error::Error;

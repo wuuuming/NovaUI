@@ -47,10 +47,13 @@ pub struct Parts {
     pub track: Id,
     pub thumb: Id,
 }
+/// Seconds a press on the track waits before accelerating continuously toward the finger.
+pub const HOLD_DELAY: f64 = 0.25;
+
 #[derive(Clone, Copy)]
 enum Press {
     Thumb(f32),
-    Track(f32),
+    Track { y: f32, direction: f32, since: Option<f64>, last_at: f64, holding: bool },
 }
 #[derive(Default)]
 pub struct Scrollbar {
@@ -58,6 +61,7 @@ pub struct Scrollbar {
     minimum: f32,
     press: Option<Press>,
     moved: bool,
+    touch_press: bool,
     expanded: bool,
     hover_since: Option<f64>,
     leave_since: Option<f64>,
@@ -71,16 +75,27 @@ impl Scrollbar {
     pub fn grabbed(&self) -> bool {
         matches!(self.press, Some(Press::Thumb(_)))
     }
+    /// True once a press on the track has passed `HOLD_DELAY` and is accelerating toward the finger.
+    pub fn holding(&self) -> bool {
+        matches!(self.press, Some(Press::Track { holding: true, .. }))
+    }
     pub fn cancel(&mut self) {
         self.press = None;
         self.moved = false;
+        self.touch_press = false;
     }
     pub fn press(&mut self, y: f32) {
         let (top, length) = self.range.thumb(self.minimum);
         self.press = if y >= top && y <= top + length && length > 0.0 {
             Some(Press::Thumb((y - top) / length))
         } else {
-            Some(Press::Track(if y < top { -1.0 } else { 1.0 }))
+            Some(Press::Track {
+                y,
+                direction: if y < top { -1.0 } else { 1.0 },
+                since: None,
+                last_at: 0.0,
+                holding: false,
+            })
         };
         self.moved = false;
     }
@@ -90,18 +105,76 @@ impl Scrollbar {
         let travel = self.range.viewport - length;
         (travel > 0.0).then(|| self.range.clamp((y - grab * length) / travel * self.range.reach()))
     }
-    pub fn drag(&mut self, y: f32) -> Option<f32> {
-        self.moved = true;
-        let offset = self.dragged_to(y);
-        if let Some(offset) = offset {
-            self.range.offset = offset;
+    /// Scroll offset that centers the thumb directly under `y` on the track.
+    fn track_target(&self, y: f32) -> f32 {
+        let (_, length) = self.range.thumb(self.minimum);
+        let travel = self.range.viewport - length;
+        if travel <= 0.0 {
+            return 0.0;
         }
-        offset
+        self.range.clamp((y - length * 0.5) / travel * self.range.reach())
+    }
+    pub fn drag(&mut self, y: f32) -> Option<f32> {
+        match &mut self.press {
+            Some(Press::Thumb(_)) => {
+                self.moved = true;
+                let offset = self.dragged_to(y);
+                if let Some(offset) = offset {
+                    self.range.offset = offset;
+                }
+                offset
+            }
+            Some(Press::Track { y: py, .. }) => {
+                *py = y;
+                None
+            }
+            None => None,
+        }
+    }
+    /// Advances an active track long-press (`>= HOLD_DELAY`) along an uncapped WinUI acceleration
+    /// ramp, clamping directly at `track_target(y)` so the thumb stops cleanly under the finger.
+    pub fn hold_step(&mut self, now: f64) -> Option<f32> {
+        let target = match self.press {
+            Some(Press::Track { y, .. }) => self.track_target(y),
+            _ => return None,
+        };
+        let Some(Press::Track { since, last_at, holding, .. }) = &mut self.press else {
+            return None;
+        };
+        let t0 = *since.get_or_insert(now);
+        if now < t0 + HOLD_DELAY {
+            return None;
+        }
+        if !*holding {
+            *holding = true;
+            *last_at = (t0 + HOLD_DELAY).min(now);
+        }
+        let dt = (now - *last_at).clamp(0.0, 0.1);
+        *last_at = now;
+        let diff = target - self.range.offset;
+        if diff.abs() <= 0.5 {
+            if diff != 0.0 {
+                self.range.offset = target;
+                return Some(target);
+            }
+            return None;
+        }
+        if dt <= 0.0 {
+            return None;
+        }
+        let held = (now - (t0 + HOLD_DELAY)).max(0.0);
+        let base = 2.5 * f64::from(self.range.viewport.max(48.0));
+        let speed = (base * (1.8 * held).exp().min(1e7)) as f32;
+        let step = speed * dt as f32;
+        let next =
+            if diff > 0.0 { (self.range.offset + step).min(target) } else { (self.range.offset - step).max(target) };
+        self.range.offset = next;
+        Some(next)
     }
     pub fn release(&mut self, y: f32) -> Option<f32> {
         let result = match self.press {
             Some(Press::Thumb(_)) => self.dragged_to(y),
-            Some(Press::Track(direction)) if !self.moved => {
+            Some(Press::Track { direction, holding: false, .. }) => {
                 Some(self.range.clamp(self.range.offset + direction * self.range.viewport))
             }
             _ => None,
@@ -112,10 +185,27 @@ impl Scrollbar {
         self.cancel();
         result
     }
+    fn hold_wake(&mut self, now: f64) -> Option<f64> {
+        let target = match self.press {
+            Some(Press::Track { y, .. }) => self.track_target(y),
+            _ => return None,
+        };
+        let Some(Press::Track { since, .. }) = &mut self.press else {
+            return None;
+        };
+        let t0 = *since.get_or_insert(now);
+        if now < t0 + HOLD_DELAY {
+            Some(t0 + HOLD_DELAY)
+        } else if (target - self.range.offset).abs() > 0.5 {
+            Some(now)
+        } else {
+            None
+        }
+    }
     fn pose(&mut self, now: f64, hovered: bool, skin: Skin) -> (f32, Option<f64>) {
         let before = self.expanded;
         let mut wake = None;
-        if self.grabbed() && self.moved {
+        if (self.grabbed() && self.moved) || self.holding() || self.touch_press {
             self.expanded = true;
             self.hover_since = None;
             self.leave_since = None;
@@ -141,6 +231,8 @@ impl Scrollbar {
         if !self.pose.done(now) {
             wake = Some(now);
         }
+        let hold = self.hold_wake(now);
+        let wake = [wake, hold].into_iter().flatten().reduce(f64::min);
         (self.pose.at(now), wake)
     }
     /// Geometry is in DIPs. The root's placement and the brushes are owned by the DSL skin.
@@ -167,6 +259,7 @@ impl Scrollbar {
             return None;
         }
         let hovered = ui.tree.el(parts.root).hovered();
+        self.touch_press = ui.is_touch() && self.press.is_some();
         let (pose, wake) = self.pose(ui.now, hovered, skin);
         ui.tree.set_opacity(parts.root, opacity);
         let gutter = skin.thin + (skin.width - skin.thin) * pose;

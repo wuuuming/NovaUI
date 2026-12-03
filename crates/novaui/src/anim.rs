@@ -32,6 +32,20 @@ pub enum Ease {
     /// rest at its end: 1 − (1 − t)²(1 + (2 − r)t). A motion turned to a new end mid-way takes it
     /// on at the speed it had (`Glide`); `Carry(3.0)` is `OutCubic`, `Carry(0.0)` a smoothstep.
     Carry(f32),
+    /// Exponential friction decay `(1 − e^(−k·t)) / (1 − e^(−k))` (`k > 0`), matching WinUI
+    /// DirectManipulation's memoryless touch inertia (`Glide::fling`).
+    Decay(f32),
+}
+
+/// Phase of a single-finger touch scroll on an element with `wheel-events`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scroll {
+    /// Finger went down over a scrollable container (catches a moving fling).
+    Hold,
+    /// Finger panned by `dy` dips (positive = finger moved down = offset decreases, matching `Wheel`).
+    Pan(f32),
+    /// Finger lifted with vertical release velocity `vy` dips/s (`0.0` = stopped or cancelled).
+    Fling(f32),
 }
 
 /// What an exit leaves at its end (`Tree::exit`).
@@ -164,15 +178,14 @@ pub struct GlideSkin {
 }
 
 impl GlideSkin {
-    /// 3 ms a dip (a notch of 48 dips in 144 ms), 80 to 400 ms, on a cubic ease-out; up to
-    /// three notches' worth. WinUI's offset change (5 ms a dip, 50 ms to 1 s, on
-    /// `Ease::Decelerate`) was this once: its long slow tail read as lagging the wheel.
+    /// 3 ms a dip (a notch of 48 dips in 144 ms), 80 to 400 ms, on a cubic ease-out; uncapped
+    /// consecutive-notch acceleration (`accel = INFINITY`), resetting on pause or reversal.
     pub const STANDARD: GlideSkin = GlideSkin {
         per_dip: 0.003,
         min: 0.08,
         max: 0.4,
         ease: Ease::OutCubic,
-        accel: 3.0,
+        accel: f32::INFINITY,
         accel_window: 0.14,
         accel_step: 1.35,
     };
@@ -255,18 +268,30 @@ impl Glide {
         ((b - a) as f64 / H) as f32
     }
 
+    /// Seconds left until it arrives (`0.0` when `done`).
+    pub fn left(&self, now: f64) -> f64 {
+        self.tween.left(now)
+    }
+
+    /// Moving fast enough that a touch press on its container catches the scroll instead of
+    /// clicking the row passing underneath.
+    pub fn moving(&self, now: f64) -> bool {
+        !self.done(now) && self.speed(now).abs() > 40.0
+    }
+
     /// Stands at `v` at once.
     pub fn jump(&mut self, v: f32) {
         self.tween = Tween::rest(v);
+        self.boost = 1.0;
     }
 
-    /// A wheel notch of `dy` dips (positive: the content moves up): how far it carries the
-    /// offset back, quick notches the same way going further (`GlideSkin::accel`).
+    /// A wheel notch of `dy` dips (positive: the content moves down): how far it carries the
+    /// offset back, quick notches the same way compounding (`GlideSkin::accel`).
     pub fn notch(&mut self, dy: f32, now: f64, skin: GlideSkin) -> f32 {
         let sign = dy.signum();
         let whole = dy.abs() >= 47.5;
         self.boost = if whole && now - self.wheel_at <= skin.accel_window && sign == self.wheel_sign {
-            (self.boost.max(1.0) * skin.accel_step).min(skin.accel.max(1.0))
+            (self.boost.max(1.0) * skin.accel_step).min(skin.accel.max(1.0)).min(1e6)
         } else {
             1.0
         };
@@ -281,6 +306,59 @@ impl Glide {
         let by = self.notch(dy, now, skin);
         let to = (self.target().clamp(lo, hi.max(lo)) - by).clamp(lo, hi.max(lo));
         self.to(to, now, skin);
+    }
+
+    /// 1:1 touch pan by `dy` dips (positive = finger moved down = offset decreases), clamped
+    /// to `[lo, hi]` with zero acceleration or easing lag.
+    pub fn pan(&mut self, dy: f32, now: f64, lo: f32, hi: f32) {
+        let hi = hi.max(lo);
+        self.jump((self.at(now) - dy).clamp(lo, hi));
+    }
+
+    /// Memoryless WinUI DirectManipulation exponential-decay fling from release velocity `vy`
+    /// dips/s (`λ = 3.0 s⁻¹` ≈ `0.997/ms`), stopping cleanly when speed drops to `24 dips/s` or
+    /// at the exact instant the trajectory hits `lo` or `hi`.
+    pub fn fling(&mut self, vy: f32, now: f64, lo: f32, hi: f32) {
+        const LAMBDA: f64 = 3.0;
+        const STOP_SPEED: f64 = 24.0;
+        let hi = hi.max(lo);
+        let from = self.at(now).clamp(lo, hi);
+        let speed = f64::from(vy.abs());
+        if !vy.is_finite() || speed <= STOP_SPEED {
+            self.jump(from);
+            return;
+        }
+        // Full asymptotic travel is `-vy / λ`; stopping at `STOP_SPEED` travels `-(vy - sign·STOP) / λ`.
+        let full = -f64::from(vy) / LAMBDA;
+        let unclamped = from + (-f64::from(vy.signum()) * (speed - STOP_SPEED) / LAMBDA) as f32;
+        let to = unclamped.clamp(lo, hi);
+        let dist = f64::from((to - from).abs());
+        if dist <= 0.5 {
+            self.jump(to);
+            return;
+        }
+        // Fraction `c` of asymptotic travel `|vy| / λ` covered before stopping or hitting `[lo, hi]`.
+        let c = (dist / full.abs()).clamp(1e-4, 1.0 - 1e-5);
+        let k = -(1.0 - c).ln();
+        let dur = (k / LAMBDA).max(1e-3);
+        self.boost = 1.0;
+        self.tween = Tween::new(from, to, now, dur, Ease::Decay(k as f32));
+    }
+
+    /// Applies one `Event::Scroll` phase (`Hold` catches a moving fling on `ui`; `Pan` tracks
+    /// 1:1; `Fling` starts exponential inertia).
+    pub fn touch(&mut self, ui: &mut crate::Ui, phase: Scroll, lo: f32, hi: f32) {
+        let now = ui.now;
+        match phase {
+            Scroll::Hold => {
+                if self.moving(now) {
+                    self.jump(self.at(now).clamp(lo, hi.max(lo)));
+                    ui.catch_scroll();
+                }
+            }
+            Scroll::Pan(dy) => self.pan(dy, now, lo, hi),
+            Scroll::Fling(vy) => self.fling(vy, now, lo, hi),
+        }
     }
 
     /// Kept between `lo` and `hi` (the content changed under it): a target past them is
@@ -350,6 +428,15 @@ impl Ease {
             Ease::Carry(r) => {
                 let a = 2.0 - r.clamp(0.0, 3.0);
                 1.0 - (1.0 - t) * (1.0 - t) * (1.0 + a * t)
+            }
+            Ease::Decay(k) => {
+                let k = k.max(1e-4);
+                let denom = 1.0 - (-k).exp();
+                if denom <= 1e-6 {
+                    t
+                } else {
+                    ((1.0 - (-k * t).exp()) / denom).clamp(0.0, 1.0)
+                }
             }
         }
     }
@@ -436,7 +523,7 @@ mod tests {
         let steps: Vec<f32> = [0.0, 0.1, 0.2, 0.3, 0.4].iter().map(|&t| g.notch(48.0, t, skin)).collect();
         assert_eq!(steps[0], 48.0);
         assert!(steps.windows(2).all(|w| w[1] >= w[0]));
-        assert!((steps[4] - 48.0 * skin.accel).abs() < 1e-3, "up to accel notches' worth: {steps:?}");
+        assert!((steps[4] - 48.0 * skin.accel_step.powi(4)).abs() < 1e-3, "uncapped compounding: {steps:?}");
         assert_eq!(g.notch(48.0, 1.0, skin), 48.0, "a pause");
         g.notch(48.0, 1.05, skin);
         assert_eq!(g.notch(-48.0, 1.1, skin), -48.0, "a turn back");

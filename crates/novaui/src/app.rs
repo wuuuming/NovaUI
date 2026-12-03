@@ -69,10 +69,15 @@ pub enum Event {
         id: Id,
         on: bool,
     },
-    /// Wheel over an element with `wheel-events`, in dips (positive = content moves up).
+    /// Wheel over an element with `wheel-events`, in dips (positive = content moves down).
     Wheel {
         id: Id,
         dy: f32,
+    },
+    /// Single-finger touch scroll on an element with `wheel-events`.
+    Scroll {
+        id: Id,
+        phase: crate::anim::Scroll,
     },
     DragStart {
         id: Id,
@@ -196,6 +201,8 @@ pub struct Ui {
     pub(crate) hovered: Vec<Id>,
     pub(crate) target: Option<Id>,
     pub(crate) gesture: Pointer,
+    /// Single-primary touch gesture state and stack velocity ring.
+    pub(crate) touch: crate::input::Touch,
     /// The middle button is down (see `Pointer`).
     pub(crate) middle_down: bool,
     /// `tree.removal_version` when dead ids were last dropped from the state below.
@@ -310,6 +317,7 @@ impl Ui {
             hovered: Vec::new(),
             target: None,
             gesture: Pointer::Idle,
+            touch: Default::default(),
             middle_down: false,
             seen_removals: 0,
             seen_geometry_version: u64::MAX,
@@ -499,7 +507,7 @@ impl Ui {
     /// App timers remain runnable while the native window cannot draw (tickers are held). A
     /// backend trim needs a frame, so its overdue deadline must not spin a minimized host.
     pub(crate) fn next_app_wake(&self) -> Option<f64> {
-        [self.sched.next_timer(), self.next_blink()].into_iter().flatten().reduce(f64::min)
+        [self.sched.next_timer(), self.next_blink(), self.touch.next_wake()].into_iter().flatten().reduce(f64::min)
     }
 
     /// A timer, unarmed: `Timer::at` / `within` arm it. It delivers `msg` (`Event::Message`).

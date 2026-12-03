@@ -278,6 +278,7 @@ pub(crate) fn deliver<A: App + ?Sized>(ui: &mut Ui, app: &mut A, period: f64) {
     // An exit that ended, or a resize's trim that came, is tree work of this turn.
     ui.tree.serve_deadlines(ui.now);
     ui.tick_edits(ui.now);
+    ui.serve_touch(ui.now);
     let evs = std::mem::take(&mut ui.events);
     let mut delivered = !evs.is_empty();
     for e in evs {

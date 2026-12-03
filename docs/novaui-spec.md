@@ -23,7 +23,7 @@ frames.
 | `app` | `Ui` (the tree, input state, the host `Window`), `App` (what an app implements), `Event`, `Action`, `Popup`, `NcHit` | app state |
 | `sched` | owned time and work: `Timer`, `Ticker`, `Task`, `Queue` (serial jobs on the same workers: a latest-wins slot and a bounded backlog), `Waker`, `Subscription`, `Message`, `Priority`, `Cancel` | what the work is |
 | `model` | `Model<T>`: app state declared to the framework (value, version, subscribers) | the state's meaning |
-| `input` | hit testing, hover/press/capture, focus, keyboard, wheel, IME text (`Input`, `Mods`, `Pointer`) | OS messages |
+| `input` | hit testing, hover/press/capture, single-primary touch (`TouchDown`/`Move`/`Up`/`Cancel` → tap, double-tap, 500 ms `RightClick`, drag, `Event::Scroll`), focus, keyboard, wheel, IME text (`Input`, `Mods`, `Pointer`) | OS messages |
 | `semantics` | what an element is to the keyboard and to assistive clients: `Role`, `Semantics` (role, label, focusable, a slider's `Range`); the keyboard focus that reads it is `Ui`'s (crate-private `focus`, §6a'') | what the app's controls mean |
 | `element` | elements (slot vector + generation-checked `Id`), styles, change flags, per-element display lists, layers, damage, Taffy layout | app state |
 | `dsl` | `.nui` parser → element templates; bindings, expressions, keys and actions by name. A `Sheet` is opaque (its syntax tree is the parser's): `reads`, `actions`, `component_names`; a `Doc`'s elements by name (`get`, `id`, `names`) | app logic |
@@ -320,10 +320,10 @@ rows, `open(place, anchor)` shows it and registers the popup, and after the layo
 `place` reads the laid rows and the anchor's rect and picks the side (`Place { side, along,
 gap, shift, flip }`: below / above / right / left, flipping to the roomier side), height (the
 host's `max-height`, the window's room) and scroll, then starts the motion (`enter_as` gives one
-opening its own). `close` reverses it. `wheel`, `reveal` and `sync_rail` / `rail_event` scroll
-it: a wheel notch, a key's reveal and a page from the rail glide (`Glide`, the flyout's `glide`
+opening its own). `close` reverses it. `wheel`, `scroll`, `reveal` and `sync_rail` / `rail_event` scroll
+it: a wheel notch (with uncapped consecutive-notch acceleration), a key's reveal and a short track tap from the rail glide (`Glide`, the flyout's `glide`
 skin, `GlideSkin::STANDARD` by default; `sync_rail` stands the rows where the glide is and asks for frames
-while it moves), a dragged thumb and an opening's centred row move it at once. The widget holds no ids: the host and rail parts are passed in, as `Scrollbar::sync` takes
+while it moves), single-finger touch pans 1:1 and flings on exponential decay (`Event::Scroll`), a long-press on the rail's track (`Scrollbar::hold_step`, ≥ 250 ms) accelerates continuously until the thumb centres under the held finger without overshoot, and a dragged thumb or an opening's centred row moves it at once. The widget holds no ids: the host and rail parts are passed in, as `Scrollbar::sync` takes
 its parts. Widths and row heights are the sheet's; the widget sets none.
 
 `widgets::switch` is a switch's motion (WinUI's ToggleSwitch): the sheet makes the switch of its
@@ -633,6 +633,7 @@ beside a main window shares what `run` prepared (`prepare_env`).
 | `NOVAUI_X11=1` | force X11 in a Wayland session |
 | `NOVAUI_PRESENT=composition\|flip` | Windows, D3D11: force a present mode (§7.1; default: the fastest the machine has) |
 | `NOVAUI_AUDIT=1` / `0` | the debug contracts and the damage audit (`runtime.md` §5) in any build / off (default: on in debug builds) |
+| `NOVAUI_TOUCH_SIM=1` | debug builds: route primary mouse presses and drags through the single-touch pipeline (suppressing hover) |
 | `NOVA_FONTS_DIR` | tests only: the fonts the text tests need |
 
 ## 9 Known limits

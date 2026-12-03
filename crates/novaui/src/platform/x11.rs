@@ -81,6 +81,8 @@ struct X {
     pres_size: (i32, i32),
     /// The window manager answers `_GTK_SHOW_WINDOW_MENU` (KWin, Mutter, Xfwm list it).
     window_menu: bool,
+    /// XInput 2.2 extension opcode when window-scoped raw touch events are selected on `win`.
+    xi_opcode: Option<c_int>,
     /// An overlay's ARGB visual, and the backend it was asked for.
     argb: Option<*mut xlib::Visual>,
     backend: super::BackendKind,
@@ -439,6 +441,28 @@ impl X {
         let pres_size = crate::render::vulkan::surface_fit((0, 0), (w as i32, h as i32));
         let pres = plain_window(&xl, dpy, win, (pres_size.0 as c_uint, pres_size.1 as c_uint), xlib::ExposureMask);
         (xl.XMapWindow)(dpy, pres);
+        // Select XInput 2.2 window-scoped touch events on `win` (suppresses X server pointer emulation).
+        let xi_opcode = x11_dl::xinput2::XInput2::open().ok().and_then(|xi| {
+            let (mut opcode, mut ev, mut err) = (0, 0, 0);
+            if (xl.XQueryExtension)(dpy, c"XInputExtension".as_ptr(), &mut opcode, &mut ev, &mut err) == 0 {
+                return None;
+            }
+            let (mut maj, mut min) = (2, 2);
+            if (xi.XIQueryVersion)(dpy, &mut maj, &mut min) != 0 || (maj, min) < (2, 2) {
+                return None;
+            }
+            let bits = x11_dl::xinput2::XI_TouchBeginMask
+                | x11_dl::xinput2::XI_TouchUpdateMask
+                | x11_dl::xinput2::XI_TouchEndMask;
+            let mut bytes = bits.to_le_bytes();
+            let mut mask = x11_dl::xinput2::XIEventMask {
+                deviceid: x11_dl::xinput2::XIAllMasterDevices,
+                mask_len: bytes.len() as c_int,
+                mask: bytes.as_mut_ptr(),
+            };
+            (xi.XISelectEvents)(dpy, win, &mut mask, 1);
+            Some(opcode)
+        });
         let mut x = X {
             xl,
             dpy,
@@ -453,6 +477,7 @@ impl X {
             pres,
             pres_size,
             window_menu: false,
+            xi_opcode,
             argb: argb.map(|(v, _)| v),
             backend: opts.backend,
         };
@@ -748,6 +773,8 @@ struct XHost {
     focused: bool,
     pressed_in_client: bool,
     caption: CaptionPress,
+    touch_clock: Option<(c_ulong, f64)>,
+    touch_caption: Option<(u64, i32, i32)>,
     edge: Option<c_long>,
     sync_value: Option<x11_dl::sync::XSyncValue>,
     /// Frames are paced by the swap chain; turns and tickers (an animation's steps) by the
@@ -779,6 +806,7 @@ impl runner::Host for XHost {
             }
             let mut resized = None;
             let mut bounds_changed = false;
+            let mut pending_touch_move: Option<(u64, f32, f32, f64)> = None;
             while (self.x.xl.XPending)(self.x.dpy) > 0 {
                 let mut ev: xlib::XEvent = std::mem::zeroed();
                 (self.x.xl.XNextEvent)(self.x.dpy, &mut ev);
@@ -786,7 +814,107 @@ impl runner::Host for XHost {
                     if let Some(o) = &mut self.overlay {
                         if let Some(i) = o.raw_motion(&self.x, &mut ev, self.size) {
                             ui.input(i);
+                            continue;
                         }
+                    }
+                    let cookie = &mut ev.generic_event_cookie;
+                    let is_xi_touch = self.x.xi_opcode == Some(cookie.extension)
+                        && matches!(
+                            cookie.evtype,
+                            x11_dl::xinput2::XI_TouchBegin
+                                | x11_dl::xinput2::XI_TouchUpdate
+                                | x11_dl::xinput2::XI_TouchEnd
+                        );
+                    if is_xi_touch && (self.x.xl.XGetEventData)(self.x.dpy, cookie) != 0 {
+                        if !cookie.data.is_null() {
+                            let dev = *(cookie.data as *const x11_dl::xinput2::XIDeviceEvent);
+                            if dev.event == self.x.win {
+                                let now_s = self.t0.elapsed().as_secs_f64();
+                                let at = match self.touch_clock {
+                                    Some((m0, t0)) => {
+                                        let dt = (dev.time.wrapping_sub(m0) as i64) as f64 * 1e-3;
+                                        let est = t0 + dt;
+                                        if (est - now_s).abs() <= 0.5 {
+                                            est.max(0.0)
+                                        } else {
+                                            self.touch_clock = Some((dev.time, now_s));
+                                            now_s
+                                        }
+                                    }
+                                    None => {
+                                        self.touch_clock = Some((dev.time, now_s));
+                                        now_s
+                                    }
+                                };
+                                let id = dev.detail as u32 as u64;
+                                let (fx, fy) = (dev.event_x as f32, dev.event_y as f32);
+                                let (ix, iy) = (fx.round() as i32, fy.round() as i32);
+                                match cookie.evtype {
+                                    x11_dl::xinput2::XI_TouchBegin => {
+                                        if let Some((pid, px, py, pat)) = pending_touch_move.take() {
+                                            ui.input(Input::TouchMove { id: pid, x: px, y: py, at: pat });
+                                        }
+                                        let hit = app.nc_hit(ui, ix, iy);
+                                        let mut taken = false;
+                                        if hit != NcHit::ClientControl {
+                                            if let Some(d) = border_dir(ui, ix, iy) {
+                                                self.x.moveresize(ix, iy, d);
+                                                taken = true;
+                                            }
+                                        }
+                                        if !taken && hit == NcHit::Caption {
+                                            self.caption.press(ix, iy, &mut ui.window);
+                                            self.caption.release();
+                                            self.touch_caption = Some((id, ix, iy));
+                                        }
+                                        if !taken {
+                                            ui.input(Input::Mods(mods(dev.mods.effective as c_uint)));
+                                            ui.input(Input::TouchDown { id, x: fx, y: fy, at });
+                                        }
+                                    }
+                                    x11_dl::xinput2::XI_TouchUpdate => {
+                                        let mut handed_to_wm = false;
+                                        if let Some((cid, px, py)) = self.touch_caption {
+                                            if cid == id {
+                                                let slop = (crate::input::TOUCH_SLOP_DIP * ui.scale()).round() as i32;
+                                                if !crate::input::within(
+                                                    (ix, iy),
+                                                    (px, py),
+                                                    slop.max(crate::input::DRAG_SLOP),
+                                                ) {
+                                                    self.touch_caption = None;
+                                                    pending_touch_move = None;
+                                                    ui.input(Input::TouchCancel { id });
+                                                    self.x.moveresize(px, py, 8);
+                                                    handed_to_wm = true;
+                                                }
+                                            }
+                                        }
+                                        if !handed_to_wm {
+                                            if let Some((pid, _, py, pat)) = pending_touch_move.take() {
+                                                if pid == id {
+                                                    ui.touch_sample(pid, py, pat);
+                                                } else {
+                                                    ui.input(Input::TouchMove { id: pid, x: fx, y: py, at: pat });
+                                                }
+                                            }
+                                            pending_touch_move = Some((id, fx, fy, at));
+                                        }
+                                    }
+                                    x11_dl::xinput2::XI_TouchEnd => {
+                                        if let Some((pid, px, py, pat)) = pending_touch_move.take() {
+                                            ui.input(Input::TouchMove { id: pid, x: px, y: py, at: pat });
+                                        }
+                                        if self.touch_caption.is_some_and(|(cid, ..)| cid == id) {
+                                            self.touch_caption = None;
+                                        }
+                                        ui.input(Input::TouchUp { id, x: fx, y: fy, at });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        (self.x.xl.XFreeEventData)(self.x.dpy, cookie);
                     }
                     continue;
                 }
@@ -973,6 +1101,9 @@ impl runner::Host for XHost {
                     xlib::SelectionClear => self.x.clipboard = None,
                     _ => {}
                 }
+            }
+            if let Some((pid, px, py, pat)) = pending_touch_move.take() {
+                ui.input(Input::TouchMove { id: pid, x: px, y: py, at: pat });
             }
             // An ordinary window's bounds, for the app to keep (`Window::bounds`).
             if bounds_changed && self.overlay.is_none() {
@@ -1207,6 +1338,8 @@ fn host_loop(
             focused: false,
             pressed_in_client: false,
             caption: CaptionPress::default(),
+            touch_clock: None,
+            touch_caption: None,
             edge: None,
             sync_value: None,
             randr,

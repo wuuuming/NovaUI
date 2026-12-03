@@ -135,6 +135,7 @@ pub(super) fn open(opts: &OverlayOptions) -> Result<(HWND, Place), String> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(34), &none as *const _ as _, 4);
         let off: i32 = 1;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
+        super::disable_touch_feedback(hwnd);
         // The size was the main display's guess at the DPI; on the monitor it opened on, the
         // window has that monitor's: the app's first size request settles it.
         if opts.click_through {

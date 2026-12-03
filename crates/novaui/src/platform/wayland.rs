@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard,
-    wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
@@ -181,6 +181,14 @@ impl Drop for Keys {
 /// An xdg_toplevel configure: the size the compositor chose (if any), maximized, fullscreen.
 type Configure = (Option<(i32, i32)>, bool, bool);
 
+#[derive(Clone, Copy)]
+enum TouchRaw {
+    Down { id: i32, lx: f64, ly: f64, time: u32, serial: u32 },
+    Motion { id: i32, lx: f64, ly: f64, time: u32 },
+    Up { id: i32, lx: f64, ly: f64, time: u32 },
+    Cancel,
+}
+
 /// What the event handlers hand the loop.
 #[derive(Default)]
 struct Pending {
@@ -189,6 +197,9 @@ struct Pending {
     configure_serial: Option<u32>,
     close: bool,
     input: Vec<Input>,
+    touch: Vec<TouchRaw>,
+    touch_pos: [(i32, f64, f64); 4],
+    touch_pos_len: u8,
     /// Logical pointer position.
     pointer: Option<(f64, f64)>,
     /// Pressed with the left button at (logical) — the loop decides move/resize/client.
@@ -206,6 +217,35 @@ struct Pending {
     layer_configure: Option<(u32, u32, u32)>,
     files: Option<Vec<PathBuf>>,
     paste: Option<String>,
+}
+
+impl Pending {
+    fn set_touch_pos(&mut self, id: i32, lx: f64, ly: f64) {
+        let len = self.touch_pos_len as usize;
+        for slot in &mut self.touch_pos[..len] {
+            if slot.0 == id {
+                *slot = (id, lx, ly);
+                return;
+            }
+        }
+        if len < self.touch_pos.len() {
+            self.touch_pos[len] = (id, lx, ly);
+            self.touch_pos_len += 1;
+        }
+    }
+
+    fn take_touch_pos(&mut self, id: i32) -> (f64, f64) {
+        let len = self.touch_pos_len as usize;
+        for i in 0..len {
+            if self.touch_pos[i].0 == id {
+                let (_, lx, ly) = self.touch_pos[i];
+                self.touch_pos[i] = self.touch_pos[len - 1];
+                self.touch_pos_len -= 1;
+                return (lx, ly);
+            }
+        }
+        (0.0, 0.0)
+    }
 }
 
 /// The text input's state (`zwp_text_input_v3`): what the compositor said and what was last sent.
@@ -294,6 +334,7 @@ struct State {
     /// Outputs the surface is on (for the integer-scale fallback).
     on: Vec<wl_output::WlOutput>,
     pointer: Option<wl_pointer::WlPointer>,
+    touch: Option<wl_touch::WlTouch>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keys: Option<Keys>,
     p: Pending,
@@ -524,9 +565,38 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             if c.contains(wl_seat::Capability::Pointer) && s.pointer.is_none() {
                 s.pointer = Some(seat.get_pointer(qh, ()));
             }
+            if c.contains(wl_seat::Capability::Touch) && s.touch.is_none() {
+                s.touch = Some(seat.get_touch(qh, ()));
+            }
             if c.contains(wl_seat::Capability::Keyboard) && s.keyboard.is_none() {
                 s.keyboard = Some(seat.get_keyboard(qh, ()));
             }
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for State {
+    fn event(s: &mut Self, _: &wl_touch::WlTouch, e: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_touch::Event::Down { serial, time, id, x, y, .. } => {
+                s.serial = serial;
+                s.p.set_touch_pos(id, x, y);
+                s.p.touch.push(TouchRaw::Down { id, lx: x, ly: y, time, serial });
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                s.p.set_touch_pos(id, x, y);
+                s.p.touch.push(TouchRaw::Motion { id, lx: x, ly: y, time });
+            }
+            wl_touch::Event::Up { serial, time, id } => {
+                s.serial = serial;
+                let (lx, ly) = s.p.take_touch_pos(id);
+                s.p.touch.push(TouchRaw::Up { id, lx, ly, time });
+            }
+            wl_touch::Event::Cancel => {
+                s.p.touch_pos_len = 0;
+                s.p.touch.push(TouchRaw::Cancel);
+            }
+            _ => {}
         }
     }
 }
@@ -1174,6 +1244,9 @@ struct WlHost {
     /// A caption press, and the serial its move needs (`CaptionPress`).
     caption: CaptionPress,
     caption_serial: u32,
+    touch_clock: Option<(u32, f64)>,
+    touch_caption: Option<(i32, i32, i32, u32)>,
+    touch_overlay_id: Option<i32>,
     edge: Option<i64>,
     enter_serial: u32,
     /// Key repeat: (code, next fire time).
@@ -1378,6 +1451,124 @@ impl runner::Host for WlHost {
             if self.pressed_in_client {
                 self.pressed_in_client = false;
                 ui.input(Input::Up(phys(lx), phys(ly), MouseButton::Left));
+            }
+        }
+        // Raw Wayland touch (`wl_touch`): subpixel coordinates + libinput timestamps, coalesced per turn.
+        let touches = std::mem::take(&mut self.st.p.touch);
+        for idx in 0..touches.len() {
+            let now_s = self.t0.elapsed().as_secs_f64();
+            let mut touch_at = |ms: u32| -> f64 {
+                if let Some((m0, t0)) = self.touch_clock {
+                    let dt = (ms.wrapping_sub(m0) as i32) as f64 * 1e-3;
+                    let est = t0 + dt;
+                    if (est - now_s).abs() <= 0.5 {
+                        return est.max(0.0);
+                    }
+                }
+                self.touch_clock = Some((ms, now_s));
+                now_s
+            };
+            let phys_f = |v: f64| (v * f64::from(s)) as f32;
+            let uid_of = |tid: i32| tid as u32 as u64;
+            match touches[idx] {
+                TouchRaw::Down { id, lx, ly, time, serial } => {
+                    let (x, y) = (phys(lx), phys(ly));
+                    let hit = app.nc_hit(ui, x, y);
+                    let mut taken = false;
+                    if hit != NcHit::ClientControl {
+                        if let (Some(d), Some(seat), Some(top)) =
+                            (border_dir(ui, x, y), self.st.seat.as_ref(), self.win.top())
+                        {
+                            top.resize(seat, serial, resize_edge(d));
+                            taken = true;
+                        }
+                    }
+                    if !taken && hit == NcHit::Caption {
+                        self.caption.press(x, y, &mut ui.window);
+                        self.caption.release();
+                        self.touch_caption = Some((id, x, y, serial));
+                    }
+                    if !taken {
+                        ui.input(Input::Mods(self.st.keys.as_ref().map_or_else(Mods::default, Keys::mods)));
+                        ui.input(Input::TouchDown { id: uid_of(id), x: phys_f(lx), y: phys_f(ly), at: touch_at(time) });
+                    }
+                }
+                TouchRaw::Motion { id, lx, ly, time } => {
+                    if self.touch_overlay_id == Some(id) {
+                        if let Some(o) = self.overlay.as_mut() {
+                            if let Some((hx, hy)) = o.drag {
+                                let (dx, dy) = ((lx - hx).round() as i32, (ly - hy).round() as i32);
+                                if (dx, dy) != (0, 0) {
+                                    let lw = self.win.lw;
+                                    o.centre =
+                                        o.centre.or_else(|| self.st.output_size().map(|(w, _)| w / 2)).map(|c| c + dx);
+                                    o.bottom -= dy;
+                                    if let Role::Layer(l) = &self.win.role {
+                                        o.apply(l, lw);
+                                        self.win.surface.commit();
+                                    }
+                                    ui.window.place = Some(o.place());
+                                    ui.events.push(crate::Event::Moved);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let (x, y) = (phys(lx), phys(ly));
+                    if let Some((cid, px, py, serial)) = self.touch_caption {
+                        if cid == id {
+                            let slop = (crate::input::TOUCH_SLOP_DIP * s).round() as i32;
+                            if !crate::input::within((x, y), (px, py), slop.max(crate::input::DRAG_SLOP)) {
+                                self.touch_caption = None;
+                                ui.input(Input::TouchCancel { id: uid_of(id) });
+                                if let Some(o) = &mut self.overlay {
+                                    o.drag = Some((px as f64 / f64::from(s), py as f64 / f64::from(s)));
+                                    self.touch_overlay_id = Some(id);
+                                } else if let (Some(top), Some(seat)) = (self.win.top(), self.st.seat.as_ref()) {
+                                    top._move(seat, serial);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let at = touch_at(time);
+                    let later_motion = touches[idx + 1..]
+                        .iter()
+                        .take_while(|t| {
+                            !matches!(t, TouchRaw::Up { id: nid, .. } if *nid == id) && !matches!(t, TouchRaw::Cancel)
+                        })
+                        .any(|t| matches!(t, TouchRaw::Motion { id: nid, .. } if *nid == id));
+                    if later_motion {
+                        ui.touch_sample(uid_of(id), phys_f(ly), at);
+                    } else {
+                        ui.input(Input::TouchMove { id: uid_of(id), x: phys_f(lx), y: phys_f(ly), at });
+                    }
+                }
+                TouchRaw::Up { id, lx, ly, time } => {
+                    if self.touch_caption.is_some_and(|(cid, ..)| cid == id) {
+                        self.touch_caption = None;
+                    }
+                    if self.touch_overlay_id == Some(id) {
+                        self.touch_overlay_id = None;
+                        if let Some(o) = &mut self.overlay {
+                            o.drag = None;
+                        }
+                        continue;
+                    }
+                    let at = touch_at(time);
+                    ui.input(Input::TouchUp { id: uid_of(id), x: phys_f(lx), y: phys_f(ly), at });
+                }
+                TouchRaw::Cancel => {
+                    self.touch_caption = None;
+                    if self.touch_overlay_id.take().is_some() {
+                        if let Some(o) = &mut self.overlay {
+                            o.drag = None;
+                        }
+                    }
+                    if let Some(uid) = ui.active_touch() {
+                        ui.input(Input::TouchCancel { id: uid });
+                    }
+                }
             }
         }
         for i in std::mem::take(&mut self.st.p.input) {
@@ -1599,6 +1790,7 @@ fn connect() -> Option<Connected> {
         outputs: Vec::new(),
         on: Vec::new(),
         pointer: None,
+        touch: None,
         keyboard: None,
         keys: Keys::new(),
         p: Pending::default(),
@@ -1862,6 +2054,9 @@ fn host_loop(
         pressed_in_client: false,
         caption: CaptionPress::default(),
         caption_serial: 0,
+        touch_clock: None,
+        touch_caption: None,
+        touch_overlay_id: None,
         edge: None,
         enter_serial: 0,
         repeat: None,
