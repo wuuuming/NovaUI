@@ -1465,7 +1465,8 @@ impl runner::Host for WlHost {
                 ui.input(Input::Up(phys(lx), phys(ly), MouseButton::Left));
             }
         }
-        // Raw Wayland touch (`wl_touch`): subpixel coordinates + libinput timestamps, coalesced per turn.
+        // The touches (`wl_touch`), in order: their places in physical pixels, their times on the
+        // host's clock.
         let touches = std::mem::take(&mut self.st.p.touch);
         for touch in touches {
             let now_s = self.t0.elapsed().as_secs_f64();

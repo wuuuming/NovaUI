@@ -2218,9 +2218,7 @@ impl Tree {
             {
                 continue;
             }
-            {
-                self.stats.positioned += 1;
-            }
+            self.stats.positioned += 1;
             let e = &mut self.els[i as usize];
             e.pkey = Some(key);
             // A group moves in whole pixels, after rounding, so its content rounds as at rest.
@@ -2674,14 +2672,10 @@ impl Tree {
                 (e.tgt, e.painted, e.lgrp)
             };
             if invalid & PAINT != 0 {
-                {
-                    self.stats.painted += 1;
-                }
+                self.stats.painted += 1;
                 self.record(i);
             } else {
-                {
-                    self.stats.moved += 1;
-                }
+                self.stats.moved += 1;
             }
             let e = &mut self.els[i as usize];
             // Kept as drawn: clipped by the clip it was drawn under, so a later damage of the old
@@ -2987,9 +2981,7 @@ impl Tree {
         }
         for r in self.text.take_uploads() {
             be.upload_atlas(r, &self.text.atlas, crate::text::ATLAS);
-            {
-                self.stats.atlas_px += r.area();
-            }
+            self.stats.atlas_px += r.area();
         }
         // Layers, innermost first.
         let mut scratch = std::mem::take(&mut self.scratch);
@@ -3005,9 +2997,7 @@ impl Tree {
             }
             let Some(l) = self.layers.get_mut(&id) else { continue };
             if !l.allocated {
-                {
-                    self.stats.layer_allocs += 1;
-                }
+                self.stats.layer_allocs += 1;
                 be.layer_alloc(id, l.w, l.h);
                 l.allocated = true;
                 l.damage = Damage::default();
@@ -3021,15 +3011,9 @@ impl Tree {
                     continue;
                 }
                 self.collect(id, r, &mut scratch);
-                {
-                    self.stats.prims += scratch.len() as u64;
-                }
-                {
-                    self.stats.layer_px += r.area();
-                }
-                {
-                    self.stats.draws += 1;
-                }
+                self.stats.prims += scratch.len() as u64;
+                self.stats.layer_px += r.area();
+                self.stats.draws += 1;
                 be.draw(Target::Layer(id), r, (0, 0), TRANSPARENT, &scratch);
                 let e = &self.els[id as usize];
                 let lr = e.layer_dst();
@@ -3055,15 +3039,9 @@ impl Tree {
         let clear = self.clear;
         for r in &dmg {
             self.collect(0, *r, &mut scratch);
-            {
-                self.stats.prims += scratch.len() as u64;
-            }
-            {
-                self.stats.canvas_px += r.area();
-            }
-            {
-                self.stats.draws += 1;
-            }
+            self.stats.prims += scratch.len() as u64;
+            self.stats.canvas_px += r.area();
+            self.stats.draws += 1;
             if let Some(c) = self.frame_stroke {
                 // Only where the region reaches the window's edge.
                 if r.x == 0 || r.y == 0 || r.r() >= win.w || r.b() >= win.h {

@@ -163,8 +163,9 @@ thread_local! {
     static NC_TRACKING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Turns off Windows' built-in visual contact circles and press-and-hold ring on `hwnd` so raw
-/// `WM_POINTER*` touch contacts arrive with zero OS gesture hold latency or DWM overlay work.
+/// Turns off what Windows draws and does for a touch on `hwnd` by itself (the contact's circle,
+/// the tap's and the double tap's marks, the press-and-hold ring and its secondary press): `Ui`
+/// follows the contact and makes of it what it is (`touch.rs`).
 pub(super) fn disable_touch_feedback(hwnd: HWND) {
     let off = FALSE;
     let sz = std::mem::size_of::<BOOL>() as u32;
