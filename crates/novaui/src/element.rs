@@ -93,7 +93,9 @@ pub struct El {
     hover_events: bool,
     press_events: bool,
     wheel_events: bool,
+    scroll_events: bool,
     drag_events: bool,
+    touch_drag: TouchDrag,
     editable: bool,
     /// It has the keyboard focus and the focus came from the keyboard (or an assistive client):
     /// the focus visual is drawn around it.
@@ -232,6 +234,14 @@ impl El {
     pub fn drag_events(&self) -> bool {
         self.drag_events
     }
+    /// A finger moved over it or its content pans it (`Event::Scroll`).
+    pub fn scroll_events(&self) -> bool {
+        self.scroll_events
+    }
+    /// How a finger drags it, when it hears drags.
+    pub fn touch_drag(&self) -> TouchDrag {
+        self.touch_drag
+    }
     pub fn editable(&self) -> bool {
         self.editable
     }
@@ -267,7 +277,24 @@ pub enum Listen {
     /// off): a look that follows the press with motion of its own (a switch's knob).
     Press,
     Wheel,
+    /// `Event::Scroll` as a finger pans it: what scrolls under a wheel scrolls under a finger.
+    Scroll,
     Drag,
+}
+
+/// How a finger drags a `drag-events` element (`.nui` `touch-drag`). A mouse drags them all
+/// alike: its wheel scrolls, so a press that moves is never a scroll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchDrag {
+    /// From the press on, any way (`now`): a thumb, a grip, a scrubber.
+    #[default]
+    Now,
+    /// Along x (`x`), a slider: inside a `scroll-events` element a finger moved along y scrolls
+    /// that instead.
+    X,
+    /// Not at all (`none`), a row a mouse sweeps: a finger moved over it scrolls what holds it,
+    /// one lifted in place presses and releases it, one held still is a secondary press.
+    None,
 }
 
 /// What positioning hands an element from its parent.
@@ -1348,6 +1375,13 @@ impl Tree {
         }
     }
 
+    /// How a finger drags it (`TouchDrag`).
+    pub fn set_touch_drag(&mut self, id: Id, how: TouchDrag) {
+        if self.alive(id) {
+            self.els[id.idx as usize].touch_drag = how;
+        }
+    }
+
     /// Asks for (or stops asking for) one kind of pointer input (`Listen`).
     pub fn set_listen(&mut self, id: Id, listen: Listen, on: bool) {
         if self.alive(id) {
@@ -1356,6 +1390,7 @@ impl Tree {
                 Listen::Hover => e.hover_events = on,
                 Listen::Press => e.press_events = on,
                 Listen::Wheel => e.wheel_events = on,
+                Listen::Scroll => e.scroll_events = on,
                 Listen::Drag => e.drag_events = on,
             }
             self.access_touch(id.idx);
@@ -3273,7 +3308,9 @@ impl El {
             hover_events: false,
             press_events: false,
             wheel_events: false,
+            scroll_events: false,
             drag_events: false,
+            touch_drag: TouchDrag::Now,
             editable: false,
             ring: false,
             action: None,

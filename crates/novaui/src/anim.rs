@@ -32,20 +32,9 @@ pub enum Ease {
     /// rest at its end: 1 − (1 − t)²(1 + (2 − r)t). A motion turned to a new end mid-way takes it
     /// on at the speed it had (`Glide`); `Carry(3.0)` is `OutCubic`, `Carry(0.0)` a smoothstep.
     Carry(f32),
-    /// Exponential friction decay `(1 − e^(−k·t)) / (1 − e^(−k))` (`k > 0`), matching WinUI
-    /// DirectManipulation's memoryless touch inertia (`Glide::fling`).
+    /// A speed that falls by the same part in every equal time, cut off at its end:
+    /// (1 − e^(−k·t)) / (1 − e^(−k)), `k > 0`. A flung scroll (`Glide::fling`).
     Decay(f32),
-}
-
-/// Phase of a single-finger touch scroll on an element with `wheel-events`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Scroll {
-    /// Finger went down over a scrollable container (catches a moving fling).
-    Hold,
-    /// Finger panned by `dy` dips (positive = finger moved down = offset decreases, matching `Wheel`).
-    Pan(f32),
-    /// Finger lifted with vertical release velocity `vy` dips/s (`0.0` = stopped or cancelled).
-    Fling(f32),
 }
 
 /// What an exit leaves at its end (`Tree::exit`).
@@ -197,6 +186,17 @@ impl Default for GlideSkin {
     }
 }
 
+/// A glide moving faster than this (dips/s) is caught by a finger that lands on what it scrolls
+/// (`Glide::fast_until`); slower, the finger presses what is under it.
+const CATCH_SPEED: f32 = 40.0;
+/// How fast a flung scroll slows (1/s): its speed falls by e every third of a second.
+const FLING_DECAY: f64 = 3.0;
+/// A flung scroll slower than this (dips/s) has stopped.
+const FLING_REST: f64 = 24.0;
+/// The most quick notches compound to, whatever the skin allows: far past any content's reach,
+/// and the product stays finite.
+const BOOST_MAX: f32 = 1e6;
+
 /// A scroll offset that glides to where it is sent (a wheel notch, a reveal, a page): every
 /// scrolled thing moves the same way. The holder reads `at(now)` each frame and asks for a frame
 /// while it is not `done`; a resize or a new content is not a scroll and `jump`s.
@@ -273,10 +273,23 @@ impl Glide {
         self.tween.left(now)
     }
 
-    /// Moving fast enough that a touch press on its container catches the scroll instead of
-    /// clicking the row passing underneath.
-    pub fn moving(&self, now: f64) -> bool {
-        !self.done(now) && self.speed(now).abs() > 40.0
+    /// Stands where it is at `now` (a finger came down on what it scrolls).
+    pub fn stop(&mut self, now: f64) {
+        self.jump(self.at(now));
+    }
+
+    /// Until when it moves faster than `CATCH_SPEED`: a finger landing on what it scrolls before
+    /// then means to stop it, not to press what passes under it (`Ui::scroll_moves`). `now`
+    /// when it is no faster already.
+    pub fn fast_until(&self, now: f64) -> f64 {
+        // Its speed falls toward its end: the last of these steps of its way still that fast.
+        const STEPS: u32 = 32;
+        let step = self.left(now) / f64::from(STEPS);
+        (0..STEPS)
+            .rev()
+            .map(|k| now + step * f64::from(k))
+            .find(|&t| self.speed(t).abs() > CATCH_SPEED)
+            .map_or(now, |t| t + step)
     }
 
     /// Stands at `v` at once.
@@ -291,7 +304,7 @@ impl Glide {
         let sign = dy.signum();
         let whole = dy.abs() >= 47.5;
         self.boost = if whole && now - self.wheel_at <= skin.accel_window && sign == self.wheel_sign {
-            (self.boost.max(1.0) * skin.accel_step).min(skin.accel.max(1.0)).min(1e6)
+            (self.boost.max(1.0) * skin.accel_step).min(skin.accel.max(1.0)).min(BOOST_MAX)
         } else {
             1.0
         };
@@ -308,57 +321,36 @@ impl Glide {
         self.to(to, now, skin);
     }
 
-    /// 1:1 touch pan by `dy` dips (positive = finger moved down = offset decreases), clamped
-    /// to `[lo, hi]` with zero acceleration or easing lag.
+    /// A finger panned it by `dy` dips (positive: the content moves down): it stands that far
+    /// back at once, held between `lo` and `hi`. A finger is followed, not eased after.
     pub fn pan(&mut self, dy: f32, now: f64, lo: f32, hi: f32) {
-        let hi = hi.max(lo);
-        self.jump((self.at(now) - dy).clamp(lo, hi));
+        self.jump((self.at(now) - dy).clamp(lo, hi.max(lo)));
     }
 
-    /// Memoryless WinUI DirectManipulation exponential-decay fling from release velocity `vy`
-    /// dips/s (`λ = 3.0 s⁻¹` ≈ `0.997/ms`), stopping cleanly when speed drops to `24 dips/s` or
-    /// at the exact instant the trajectory hits `lo` or `hi`.
-    pub fn fling(&mut self, vy: f32, now: f64, lo: f32, hi: f32) {
-        const LAMBDA: f64 = 3.0;
-        const STOP_SPEED: f64 = 24.0;
+    /// A finger let it go at `v` dips a second (positive: the content moving down): it goes on
+    /// from that speed, slowing by `FLING_DECAY`, until it is slower than `FLING_REST` or comes
+    /// to `lo` or `hi`.
+    pub fn fling(&mut self, v: f32, now: f64, lo: f32, hi: f32) {
         let hi = hi.max(lo);
         let from = self.at(now).clamp(lo, hi);
-        let speed = f64::from(vy.abs());
-        if !vy.is_finite() || speed <= STOP_SPEED {
+        let speed = f64::from(v.abs());
+        if !v.is_finite() || speed <= FLING_REST {
             self.jump(from);
             return;
         }
-        // Full asymptotic travel is `-vy / λ`; stopping at `STOP_SPEED` travels `-(vy - sign·STOP) / λ`.
-        let full = -f64::from(vy) / LAMBDA;
-        let unclamped = from + (-f64::from(vy.signum()) * (speed - STOP_SPEED) / LAMBDA) as f32;
-        let to = unclamped.clamp(lo, hi);
-        let dist = f64::from((to - from).abs());
-        if dist <= 0.5 {
+        // A speed falling as e^(-λt) travels v/λ in all; down to `FLING_REST`, (v - rest)/λ.
+        let all = speed / FLING_DECAY;
+        let to = (from - v.signum() * ((speed - FLING_REST) / FLING_DECAY) as f32).clamp(lo, hi);
+        let way = f64::from((to - from).abs());
+        if way <= 0.5 {
             self.jump(to);
             return;
         }
-        // Fraction `c` of asymptotic travel `|vy| / λ` covered before stopping or hitting `[lo, hi]`.
-        let c = (dist / full.abs()).clamp(1e-4, 1.0 - 1e-5);
-        let k = -(1.0 - c).ln();
-        let dur = (k / LAMBDA).max(1e-3);
+        // It has gone the part `way / all` of that at e^(-λt) = 1 - way/all: the time it stops
+        // or meets an end, and the curve's shape up to there (`Ease::Decay`).
+        let k = -(1.0 - (way / all).clamp(1e-4, 1.0 - 1e-5)).ln();
         self.boost = 1.0;
-        self.tween = Tween::new(from, to, now, dur, Ease::Decay(k as f32));
-    }
-
-    /// Applies one `Event::Scroll` phase (`Hold` catches a moving fling on `ui`; `Pan` tracks
-    /// 1:1; `Fling` starts exponential inertia).
-    pub fn touch(&mut self, ui: &mut crate::Ui, phase: Scroll, lo: f32, hi: f32) {
-        let now = ui.now;
-        match phase {
-            Scroll::Hold => {
-                if self.moving(now) {
-                    self.jump(self.at(now).clamp(lo, hi.max(lo)));
-                    ui.catch_scroll();
-                }
-            }
-            Scroll::Pan(dy) => self.pan(dy, now, lo, hi),
-            Scroll::Fling(vy) => self.fling(vy, now, lo, hi),
-        }
+        self.tween = Tween::new(from, to, now, (k / FLING_DECAY).max(1e-3), Ease::Decay(k as f32));
     }
 
     /// Kept between `lo` and `hi` (the content changed under it): a target past them is

@@ -16,7 +16,9 @@ sidebar:
 
 ## 事件
 
-输入以 `Event` 到达：`Click`（带元素的动作）、`Hover`、`Pressed`、`DragStart`、`Drag`、`DragEnd`、`DragCancel`、`Wheel`、`Key`，文本框发出的 `Edit`、`Submit`、`Cancel`、`Blur`，按在打开的浮出层外时的 `PressOutside`，等等。元素声明自己想听什么：`on-click`、`hover-events`、`press-events`、`drag-events`、`wheel-events`。
+输入以 `Event` 到达：`Click`（带元素的动作）、`Hover`、`Pressed`、`DragStart`、`Drag`、`DragEnd`、`DragCancel`、`Wheel`、`Scroll`、`Key`，文本框发出的 `Edit`、`Submit`、`Cancel`、`Blur`，按在打开的浮出层外时的 `PressOutside`，等等。元素声明自己想听什么：`on-click`、`hover-events`、`press-events`、`drag-events`、`wheel-events`、`scroll-events`。
+
+手指发出的事件和鼠标相同：轻点是 `Click`，按住不动是 `RightClick`，在 `drag-events` 元素上移动则拖动它（`touch-drag` 说明怎样拖：`now` 从按下起，`x` 只沿横向，`none` 不拖）。在 `scroll-events` 元素内移动时发出的是 `Scroll`，由 `widgets::scroll::Scroller` 像处理滚轮一样处理：内容跟随手指，抬起后继续滑行。
 
 **消息**是应用自己的值。句柄用消息创建，并以 `Event::Message` 投递：
 

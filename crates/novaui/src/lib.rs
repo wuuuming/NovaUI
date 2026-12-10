@@ -24,13 +24,14 @@ pub mod semantics;
 mod style;
 pub mod text;
 pub mod theme;
+mod touch;
 pub mod trace;
 mod vector;
 pub mod widgets;
 
-pub use anim::{Ease, Pose, Prop, Scroll, Then};
-pub use app::{Action, App, Event, FilePick, NcHit, Popup, Ui};
-pub use element::{Id, Listen, State, Tree};
+pub use anim::{Ease, Pose, Prop, Then};
+pub use app::{Action, App, Event, FilePick, NcHit, Popup, Scroll, Ui};
+pub use element::{Id, Listen, State, TouchDrag, Tree};
 pub use error::Error;
 pub use font_scan::{system_fonts, SystemFont};
 pub use geom::*;

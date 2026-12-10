@@ -23,7 +23,7 @@ frames.
 | `app` | `Ui` (the tree, input state, the host `Window`), `App` (what an app implements), `Event`, `Action`, `Popup`, `NcHit` | app state |
 | `sched` | owned time and work: `Timer`, `Ticker`, `Task`, `Queue` (serial jobs on the same workers: a latest-wins slot and a bounded backlog), `Waker`, `Subscription`, `Message`, `Priority`, `Cancel` | what the work is |
 | `model` | `Model<T>`: app state declared to the framework (value, version, subscribers) | the state's meaning |
-| `input` | hit testing, hover/press/capture, single-primary touch (`TouchDown`/`Move`/`Up`/`Cancel` → tap, double-tap, 500 ms `RightClick`, drag, `Event::Scroll`), focus, keyboard, wheel, IME text (`Input`, `Mods`, `Pointer`) | OS messages |
+| `input` | hit testing, hover/press/capture, focus, keyboard, wheel, IME text (`Input`, `Mods`, `Pointer`); one finger's gesture (`touch`) | OS messages |
 | `semantics` | what an element is to the keyboard and to assistive clients: `Role`, `Semantics` (role, label, focusable, a slider's `Range`); the keyboard focus that reads it is `Ui`'s (crate-private `focus`, §6a'') | what the app's controls mean |
 | `element` | elements (slot vector + generation-checked `Id`), styles, change flags, per-element display lists, layers, damage, Taffy layout | app state |
 | `dsl` | `.nui` parser → element templates; bindings, expressions, keys and actions by name. A `Sheet` is opaque (its syntax tree is the parser's): `reads`, `actions`, `component_names`; a `Doc`'s elements by name (`get`, `id`, `names`) | app logic |
@@ -33,7 +33,7 @@ frames.
 | `theme` | the token table the DSL resolves names in (`Theme`, `install`); presets: WinUI dark, Material 3 baseline dark / light (`md-sys-*` names) | which theme an app uses |
 | `font_scan` (re-exported) | installed families (`system_fonts`, each file read only to its `name` / `OS/2` tables, once per process); `Tree::set_font(Some(family))` puts one ahead of the default order | which family an app offers |
 | `i18n` | strings by key (`Strings`, `i18n::global()`, `t`): `key = text` tables per locale, owner namespaces (`add_under`, `replace_under`), `{name}` arguments, fallback active → `en` → the key (logged once); `platform::locale()` | the app's tables and its locale choice |
-| `widgets` | `TextEdit` (`text_field`), `Flyout`, `VirtualList` (`list`), `Scrollbar` (`scroll`), `switch`, `qr` | what a row shows |
+| `widgets` | `TextEdit` (`text_field`), `Flyout`, `VirtualList` (`list`), `Scroller` and `Scrollbar` (`scroll`), `switch`, `qr` | what a row shows |
 | `error` (re-exported) | `Error`: what a fallible call returns (`Parse { line, msg }`, `Platform`); a broken invariant inside novaui is a `debug_assert!`, not an `Error` | how the app reports it |
 | `trace` | `NOVAUI_TRACE` runtime counters (`runtime.md` §9) | — |
 | `platform` | `Window` (handle, state, requests), `run`, overlays (`run_overlay`, `spawn_overlay`, §7.2), `open` (a URL or a path, with the system's opener, off the UI thread), `locale`, per OS: window, custom caption, DPI, event loop, frame pacing, drag-drop, file pickers, clipboard | tree semantics |
@@ -320,11 +320,40 @@ rows, `open(place, anchor)` shows it and registers the popup, and after the layo
 `place` reads the laid rows and the anchor's rect and picks the side (`Place { side, along,
 gap, shift, flip }`: below / above / right / left, flipping to the roomier side), height (the
 host's `max-height`, the window's room) and scroll, then starts the motion (`enter_as` gives one
-opening its own). `close` reverses it. `wheel`, `scroll`, `reveal` and `sync_rail` / `rail_event` scroll
-it: a wheel notch (with uncapped consecutive-notch acceleration), a key's reveal and a short track tap from the rail glide (`Glide`, the flyout's `glide`
-skin, `GlideSkin::STANDARD` by default; `sync_rail` stands the rows where the glide is and asks for frames
-while it moves), single-finger touch pans 1:1 and flings on exponential decay (`Event::Scroll`), a long-press on the rail's track (`Scrollbar::hold_step`, ≥ 250 ms) accelerates continuously until the thumb centres under the held finger without overshoot, and a dragged thumb or an opening's centred row moves it at once. The widget holds no ids: the host and rail parts are passed in, as `Scrollbar::sync` takes
+opening its own). `close` reverses it. Its rows scroll as everything does (`Scroller`, below):
+`event` takes a wheel or a finger over it and a hand on its rail, `reveal` brings a row into view
+(a key's reveal glides, an opening's centred row stands at once), and `sync_rail` stands the rows
+where the scroll is and asks for frames while it moves. The widget holds no ids: the host and
+rail parts are passed in, as `Scrollbar::sync` takes
 its parts. Widths and row heights are the sheet's; the widget sets none.
+
+`widgets::scroll::Scroller` is what scrolls one thing: its offset's motion (`anim::Glide`), its
+rail when it has one (`Scrollbar`), and what input does to them. `event` answers a wheel over the
+host or the rail (a notch is 48 dips; quick notches the same way compound), a finger on the host
+(`Event::Scroll`: held, the scroll stops; panned, it follows the finger; let go, it runs on from
+the finger's speed and slows to rest) and a hand on the rail (a dragged thumb carries the
+content; a press on the track pages, or held a quarter of a second runs the offset toward the
+pointer, gathering speed, and stops with the thumb under it). The owner says how far the offset
+reaches with each call, since content changes under a scroll, puts its content at `at(now)`, and
+asks for frames while it is not `done`. A scroll that moves by itself says until when
+(`Ui::scroll_moves`): a finger landing on it before then stops it and presses nothing.
+
+**Touch.** One finger is followed (`touch.rs`); a mouse does nothing while it is down. What it
+does to an element is what the sheet says of the element:
+
+| `.nui` | A finger |
+|---|---|
+| an `on-click` | taps it: `Click`; twice in place within 0.3 s: `DoubleClick` |
+| `scroll-events: true` | moved over it or what it holds, pans it: `Event::Scroll` (`Hold`, `Pan`, `Fling`) |
+| `drag-events: true` | drags it from the press on (`touch-drag: now`, the default: a thumb, a grip) |
+| … `touch-drag: x` | drags it along x; inside a scroller a move along y scrolls instead (a slider on a page) |
+| … `touch-drag: none` | does not drag it: moved, it scrolls what holds the element; lifted in place, it presses and releases it (`Press`, `DragEnd`, as a mouse's click on it); held still, `RightClick` (a row a mouse sweeps) |
+
+A finger held still for half a second on anything it does not drag at once is a secondary press
+(`RightClick`). It moves 8 dips before its press becomes a scroll or a drag. Inside a scroller a
+press shows after 80 ms, so a swipe does not flash the row it starts on. There is no hover. A
+host sends every move a digitizer reports (`Input::TouchMove`, each with the time it happened);
+`Ui` keeps them for the fling's speed and follows the last once a turn.
 
 `widgets::switch` is a switch's motion (WinUI's ToggleSwitch): the sheet makes the switch of its
 looks (the track's off and on, the knob's off and on, the knob's box at its pressed size, placed
@@ -633,7 +662,7 @@ beside a main window shares what `run` prepared (`prepare_env`).
 | `NOVAUI_X11=1` | force X11 in a Wayland session |
 | `NOVAUI_PRESENT=composition\|flip` | Windows, D3D11: force a present mode (§7.1; default: the fastest the machine has) |
 | `NOVAUI_AUDIT=1` / `0` | the debug contracts and the damage audit (`runtime.md` §5) in any build / off (default: on in debug builds) |
-| `NOVAUI_TOUCH_SIM=1` | debug builds: route primary mouse presses and drags through the single-touch pipeline (suppressing hover) |
+| `NOVAUI_TOUCH_SIM=1` | debug builds: the mouse's left button is a finger (its presses and drags go through the touch gesture; no hover) |
 | `NOVA_FONTS_DIR` | tests only: the fonts the text tests need |
 
 ## 9 Known limits

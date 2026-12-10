@@ -84,11 +84,6 @@ thread_local! {
 
 enum Msg {
     In(Input),
-    TouchSample {
-        id: u64,
-        y: f32,
-        at: f64,
-    },
     Size(i32, i32, u32),
     Dpi,
     DisplayChanged,
@@ -255,14 +250,11 @@ fn handle_touch_pointer(hwnd: HWND, msg: u32, pointer_id: u32) {
                 unsafe { GetPointerInfoHistory(pointer_id, &mut count, Some(buf.as_mut_ptr())) }.is_ok() && count >= 1;
             if got {
                 let n = (count as usize).min(16);
-                // Windows returns history newest-first (`buf[0]` is latest): feed older samples
-                // in chronological order into the velocity ring, then emit one `TouchMove`.
-                for older in buf[1..n].iter().rev() {
-                    let (_, y) = pointer_client_xy(hwnd, older);
-                    push(Msg::TouchSample { id, y, at: pointer_time(older) });
+                // The moves this message stands for, newest first: sent oldest first.
+                for p in buf[..n].iter().rev() {
+                    let (x, y) = pointer_client_xy(hwnd, p);
+                    push(Msg::In(Input::TouchMove { id, x, y, at: pointer_time(p) }));
                 }
-                let (x, y) = pointer_client_xy(hwnd, &buf[0]);
-                push(Msg::In(Input::TouchMove { id, x, y, at: pointer_time(&buf[0]) }));
             } else {
                 let (x, y) = pointer_client_xy(hwnd, &pi);
                 push(Msg::In(Input::TouchMove { id, x, y, at: pointer_time(&pi) }));
@@ -277,17 +269,6 @@ fn handle_touch_pointer(hwnd: HWND, msg: u32, pointer_id: u32) {
         }
         _ => {}
     }
-}
-
-fn has_later_touch_move(rest: &[Msg], id: u64) -> bool {
-    for m in rest {
-        match m {
-            Msg::In(Input::TouchMove { id: nid, .. }) if *nid == id => return true,
-            Msg::In(Input::TouchUp { id: nid, .. } | Input::TouchCancel { id: nid }) if *nid == id => return false,
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Asks for the pointer's leave message (`flags`: the client's or the caption's).
@@ -1455,16 +1436,8 @@ impl runner::Host for Host {
         let mut display_changed = false;
         let mut moved = false;
         let mut minimized_now = false;
-        let mut msgs = msgs;
-        for idx in 0..msgs.len() {
-            if let Msg::In(Input::TouchMove { id, y, at, .. }) = msgs[idx] {
-                if has_later_touch_move(&msgs[idx + 1..], id) {
-                    ui.touch_sample(id, y, at);
-                    continue;
-                }
-            }
-            match std::mem::replace(&mut msgs[idx], Msg::Paint) {
-                Msg::TouchSample { id, y, at } => ui.touch_sample(id, y, at),
+        for msg in msgs {
+            match msg {
                 Msg::In(i) => {
                     // Activated: the SDR white may have changed meanwhile (Settings sends nothing).
                     self.output_check |= !self.overlay && matches!(i, Input::Focus(true));

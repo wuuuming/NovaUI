@@ -3039,15 +3039,29 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
             });
             true
         }
-        "hover-events" | "press-events" | "wheel-events" | "drag-events" => {
+        "hover-events" | "press-events" | "wheel-events" | "scroll-events" | "drag-events" => {
             let Some(b) = truthy(v) else { return false };
             let listen = match k {
                 "hover-events" => crate::element::Listen::Hover,
                 "press-events" => crate::element::Listen::Press,
                 "wheel-events" => crate::element::Listen::Wheel,
+                "scroll-events" => crate::element::Listen::Scroll,
                 _ => crate::element::Listen::Drag,
             };
             t.set_listen(id, listen, b);
+            true
+        }
+        "touch-drag" => {
+            let how = match v {
+                Val::Ident(s) => match s.as_str() {
+                    "now" => crate::element::TouchDrag::Now,
+                    "x" => crate::element::TouchDrag::X,
+                    "none" => crate::element::TouchDrag::None,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            t.set_touch_drag(id, how);
             true
         }
         "lit" => {

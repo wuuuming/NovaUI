@@ -8,12 +8,12 @@
 //! and the anchor's rect, picks the side, the height, the scroll and the position, and starts the
 //! motion. Every size it reads is the sheet's (the host's `width`, `max-height`, the rows').
 
-use crate::anim::{Glide, GlideSkin, Pose, Then};
+use crate::anim::{Pose, Then};
 use crate::app::{Event, Ui};
 use crate::element::Id;
 use crate::element::Listen;
 use crate::style::*;
-use crate::widgets::scroll::{Parts, Range, Scrollbar, Skin};
+use crate::widgets::scroll::{Parts, Scroller, Skin};
 use crate::Ease;
 
 pub const IN: Ease = Ease::Bezier(0.1, 0.9, 0.2, 1.0);
@@ -97,11 +97,8 @@ impl Place {
 /// `Scrollbar::sync` takes its parts), so it is made before the sheet is.
 #[derive(Default)]
 pub struct Flyout {
-    rail: Scrollbar,
-    /// Its rows' scroll (dips), gliding as every scroll does.
-    scroll: Glide,
-    /// How its scroll moves (`Glide`): WinUI's unless the app gives its own.
-    pub glide: GlideSkin,
+    /// Its rows' scroll (dips) and its rail, as everything that scrolls has them.
+    pub scroll: Scroller,
     /// Where it is placed after this turn's layout (`open` → `place`).
     pending: Option<Place>,
     /// It was not up when opened: `place` moves it in.
@@ -127,7 +124,7 @@ impl Flyout {
         ui.tree.set_layout(id, |l| l.height = Len::Auto);
         ui.tree.set_scroll(id, 0.0, 0.0);
         self.scroll.jump(0.0);
-        for l in [Listen::Hover, Listen::Wheel, Listen::Drag] {
+        for l in [Listen::Hover, Listen::Wheel, Listen::Scroll, Listen::Drag] {
             ui.tree.set_listen(id, l, false);
         }
         id
@@ -219,6 +216,7 @@ impl Flyout {
         });
         ui.tree.set_visual(id, |v| v.clip = scrolls);
         ui.tree.set_listen(id, Listen::Wheel, scrolls);
+        ui.tree.set_listen(id, Listen::Scroll, scrolls);
         self.rise = if side == Side::Above { RISE } else { -RISE };
         let (from, secs, ease) = self.enter.take().unwrap_or((Pose::clear_y(self.rise), IN_S, IN));
         if std::mem::take(&mut self.entering) {
@@ -255,17 +253,15 @@ impl Flyout {
         self.pending.is_some()
     }
 
-    /// A wheel over it: a notch moves 48 dips, as everywhere, and the rows glide there
-    /// (`sync_rail` moves them).
-    pub fn wheel(&mut self, ui: &mut Ui, host: Id, dy: f32) {
+    /// What `ev` does to its scroll: a wheel or a finger over it, a press, drag or wheel on its
+    /// rail (`rail`: the rail's root). The rows glide there (`sync_rail` moves them). False when
+    /// the event is neither's.
+    pub fn event(&mut self, ui: &mut Ui, host: Id, rail: Id, ev: &Event) -> bool {
+        if !crate::widgets::scroll::concerns(ev, host, Some(rail)) {
+            return false;
+        }
         let reach = reach(ui, host);
-        self.scroll.wheel(dy, ui.now, 0.0, reach, self.glide);
-    }
-
-    /// Single-finger touch pan/fling on the flyout (`Event::Scroll`).
-    pub fn scroll(&mut self, ui: &mut Ui, host: Id, phase: crate::anim::Scroll) {
-        let reach = reach(ui, host);
-        self.scroll.touch(ui, phase, 0.0, reach);
+        self.scroll.event(ui, host, Some(rail), (0.0, reach), ev)
     }
 
     /// Scrolls so `row` stands inside it (the row the keys are on: a glide); `center`: in its
@@ -292,7 +288,7 @@ impl Flyout {
             self.scroll.jump(to);
             ui.tree.set_scroll(id, 0.0, to);
         } else {
-            self.scroll.to(to, ui.now, self.glide);
+            self.scroll.to(ui, id, to);
         }
     }
 
@@ -303,11 +299,10 @@ impl Flyout {
     pub fn sync_rail(&mut self, ui: &mut Ui, host: Id, parts: Parts, skin: Skin) -> Option<f64> {
         let id = host;
         let up = ui.popups.iter().any(|p| p.id == id) && ui.tree.el(id).visual().clip;
-        let content = content_h(ui, id);
         let s = ui.scale();
         let r = ui.tree.rect(id);
         let pad = ui.tree.el(id).layout().padding;
-        let (view, total) = (r.h as f32 / s - pad[0] - pad[2], content - pad[0] - pad[2]);
+        let view = r.h as f32 / s - pad[0] - pad[2];
         if up {
             let (x, y) = ((r.x + r.w) as f32 / s - 2.0 - skin.width, r.y as f32 / s + pad[0]);
             let at = ui.tree.rect(parts.root);
@@ -321,16 +316,13 @@ impl Flyout {
         }
         let now = ui.now;
         let max = reach(ui, id);
-        if let Some(off) = self.rail.hold_step(now) {
-            self.scroll.jump(off.clamp(0.0, max));
-        }
-        self.scroll.hold(0.0, max, now, self.glide);
+        self.scroll.keep(0.0, max, now);
+        let opacity = ui.tree.el(id).visual().opacity;
+        let wake = self.scroll.sync_rail(ui, parts, view, (0.0, max), skin, up, opacity);
         let sy = self.scroll.at(now);
         if (ui.tree.el(id).scroll().1 - sy).abs() > 0.01 {
             ui.tree.set_scroll(id, 0.0, sy);
         }
-        let opacity = ui.tree.el(id).visual().opacity;
-        let wake = self.rail.sync(ui, parts, Range { viewport: view, content: total, offset: sy }, skin, up, opacity);
         // The rail is a sibling of the popup: it does not inherit its entrance motion.
         // Sample it again after the frame advances the host, including its final pose.
         if !self.scroll.done(now) || (up && ui.tree.is_animating(id, crate::Prop::Opacity)) {
@@ -338,52 +330,6 @@ impl Flyout {
         } else {
             wake
         }
-    }
-
-    /// A press, drag or wheel on its rail: it scrolls as a list does under its rail (the thumb
-    /// carries the rows; a press on the track pages). False when the event is not the rail's.
-    pub fn rail_event(&mut self, ui: &mut Ui, host: Id, parts: Parts, ev: &Event) -> bool {
-        let root = parts.root;
-        let (id, y) = match *ev {
-            Event::Press { id, y, .. } | Event::Drag { id, y, .. } | Event::DragEnd { id, y, .. } => (id, y),
-            Event::DragCancel { id } => (id, 0),
-            Event::Wheel { id, dy } if id == root => {
-                self.wheel(ui, host, dy);
-                return true;
-            }
-            Event::Scroll { id, phase } if id == host || id == root => {
-                self.scroll(ui, host, phase);
-                return true;
-            }
-            _ => return false,
-        };
-        if id != root {
-            return false;
-        }
-        let y = (y - ui.tree.rect(root).y) as f32 / ui.scale();
-        let bar = &mut self.rail;
-        let offset = match *ev {
-            Event::Press { .. } => {
-                bar.press(y);
-                None
-            }
-            Event::Drag { .. } => bar.drag(y),
-            Event::DragEnd { .. } => bar.release(y),
-            _ => {
-                bar.cancel();
-                None
-            }
-        };
-        // The thumb carries the rows as it moves; a page from the track glides there.
-        if let Some(offset) = offset {
-            if matches!(ev, Event::Drag { .. }) {
-                self.scroll.jump(offset);
-                ui.tree.set_scroll(host, 0.0, offset);
-            } else {
-                self.scroll.to(offset, ui.now, self.glide);
-            }
-        }
-        true
     }
 }
 

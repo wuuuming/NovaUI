@@ -1244,8 +1244,11 @@ struct WlHost {
     /// A caption press, and the serial its move needs (`CaptionPress`).
     caption: CaptionPress,
     caption_serial: u32,
-    touch_clock: Option<(u32, f64)>,
+    touch_clock: super::linux::EventClock,
+    /// A touch pressed on the caption (its id, place and serial): a move past the slop hands
+    /// the window to the compositor, or starts an overlay's drag.
     touch_caption: Option<(i32, i32, i32, u32)>,
+    /// The touch that drags the overlay.
     touch_overlay_id: Option<i32>,
     edge: Option<i64>,
     enter_serial: u32,
@@ -1290,6 +1293,27 @@ impl Layered {
                 layer.set_margin(0, 0, self.bottom, 0);
             }
         }
+    }
+}
+
+impl WlHost {
+    /// The overlay follows what holds it (the pointer, a touch) to (`lx`, `ly`), logical: a
+    /// layer surface has no move of the compositor's, so its margins move it.
+    fn drag_overlay(&mut self, ui: &mut Ui, lx: f64, ly: f64) {
+        let Some(o) = self.overlay.as_mut() else { return };
+        let Some((hx, hy)) = o.drag else { return };
+        let (dx, dy) = ((lx - hx).round() as i32, (ly - hy).round() as i32);
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        o.centre = o.centre.or_else(|| self.st.output_size().map(|(w, _)| w / 2)).map(|c| c + dx);
+        o.bottom -= dy;
+        if let Role::Layer(l) = &self.win.role {
+            o.apply(l, self.win.lw);
+            self.win.surface.commit();
+        }
+        ui.window.place = Some(o.place());
+        ui.events.push(crate::Event::Moved);
     }
 }
 
@@ -1392,21 +1416,9 @@ impl runner::Host for WlHost {
         if let Some((x, y)) = pointer_moved {
             let e = if self.pressed_in_client { None } else { border_dir(ui, x, y) };
             self.edge = e;
-            if let Some(o) = self.overlay.as_mut().filter(|o| o.drag.is_some()) {
-                // An overlay follows the held pointer itself: a layer surface has no move.
-                if let (Some((hx, hy)), Some((lx, ly))) = (o.drag, self.st.p.pointer) {
-                    let (dx, dy) = ((lx - hx).round() as i32, (ly - hy).round() as i32);
-                    if (dx, dy) != (0, 0) {
-                        let lw = self.win.lw;
-                        o.centre = o.centre.or_else(|| self.st.output_size().map(|(w, _)| w / 2)).map(|c| c + dx);
-                        o.bottom -= dy;
-                        if let Role::Layer(l) = &self.win.role {
-                            o.apply(l, lw);
-                            self.win.surface.commit();
-                        }
-                        ui.window.place = Some(o.place());
-                        ui.events.push(crate::Event::Moved);
-                    }
+            if self.overlay.as_ref().is_some_and(|o| o.drag.is_some()) {
+                if let Some((lx, ly)) = self.st.p.pointer {
+                    self.drag_overlay(ui, lx, ly);
                 }
             } else if let Some((px, py)) = self.caption.moved(x, y) {
                 // A caption press that left the slop is a move: the app's press ends here, and
@@ -1457,17 +1469,6 @@ impl runner::Host for WlHost {
         let touches = std::mem::take(&mut self.st.p.touch);
         for idx in 0..touches.len() {
             let now_s = self.t0.elapsed().as_secs_f64();
-            let mut touch_at = |ms: u32| -> f64 {
-                if let Some((m0, t0)) = self.touch_clock {
-                    let dt = (ms.wrapping_sub(m0) as i32) as f64 * 1e-3;
-                    let est = t0 + dt;
-                    if (est - now_s).abs() <= 0.5 {
-                        return est.max(0.0);
-                    }
-                }
-                self.touch_clock = Some((ms, now_s));
-                now_s
-            };
             let phys_f = |v: f64| (v * f64::from(s)) as f32;
             let uid_of = |tid: i32| tid as u32 as u64;
             match touches[idx] {
@@ -1490,34 +1491,23 @@ impl runner::Host for WlHost {
                     }
                     if !taken {
                         ui.input(Input::Mods(self.st.keys.as_ref().map_or_else(Mods::default, Keys::mods)));
-                        ui.input(Input::TouchDown { id: uid_of(id), x: phys_f(lx), y: phys_f(ly), at: touch_at(time) });
+                        ui.input(Input::TouchDown {
+                            id: uid_of(id),
+                            x: phys_f(lx),
+                            y: phys_f(ly),
+                            at: self.touch_clock.at(time, now_s),
+                        });
                     }
                 }
                 TouchRaw::Motion { id, lx, ly, time } => {
                     if self.touch_overlay_id == Some(id) {
-                        if let Some(o) = self.overlay.as_mut() {
-                            if let Some((hx, hy)) = o.drag {
-                                let (dx, dy) = ((lx - hx).round() as i32, (ly - hy).round() as i32);
-                                if (dx, dy) != (0, 0) {
-                                    let lw = self.win.lw;
-                                    o.centre =
-                                        o.centre.or_else(|| self.st.output_size().map(|(w, _)| w / 2)).map(|c| c + dx);
-                                    o.bottom -= dy;
-                                    if let Role::Layer(l) = &self.win.role {
-                                        o.apply(l, lw);
-                                        self.win.surface.commit();
-                                    }
-                                    ui.window.place = Some(o.place());
-                                    ui.events.push(crate::Event::Moved);
-                                }
-                            }
-                        }
+                        self.drag_overlay(ui, lx, ly);
                         continue;
                     }
                     let (x, y) = (phys(lx), phys(ly));
                     if let Some((cid, px, py, serial)) = self.touch_caption {
                         if cid == id {
-                            let slop = (crate::input::TOUCH_SLOP_DIP * s).round() as i32;
+                            let slop = (crate::touch::TOUCH_SLOP_DIP * s).round() as i32;
                             if !crate::input::within((x, y), (px, py), slop.max(crate::input::DRAG_SLOP)) {
                                 self.touch_caption = None;
                                 ui.input(Input::TouchCancel { id: uid_of(id) });
@@ -1531,18 +1521,8 @@ impl runner::Host for WlHost {
                             }
                         }
                     }
-                    let at = touch_at(time);
-                    let later_motion = touches[idx + 1..]
-                        .iter()
-                        .take_while(|t| {
-                            !matches!(t, TouchRaw::Up { id: nid, .. } if *nid == id) && !matches!(t, TouchRaw::Cancel)
-                        })
-                        .any(|t| matches!(t, TouchRaw::Motion { id: nid, .. } if *nid == id));
-                    if later_motion {
-                        ui.touch_sample(uid_of(id), phys_f(ly), at);
-                    } else {
-                        ui.input(Input::TouchMove { id: uid_of(id), x: phys_f(lx), y: phys_f(ly), at });
-                    }
+                    let at = self.touch_clock.at(time, now_s);
+                    ui.input(Input::TouchMove { id: uid_of(id), x: phys_f(lx), y: phys_f(ly), at });
                 }
                 TouchRaw::Up { id, lx, ly, time } => {
                     if self.touch_caption.is_some_and(|(cid, ..)| cid == id) {
@@ -1555,7 +1535,7 @@ impl runner::Host for WlHost {
                         }
                         continue;
                     }
-                    let at = touch_at(time);
+                    let at = self.touch_clock.at(time, now_s);
                     ui.input(Input::TouchUp { id: uid_of(id), x: phys_f(lx), y: phys_f(ly), at });
                 }
                 TouchRaw::Cancel => {
@@ -2054,7 +2034,7 @@ fn host_loop(
         pressed_in_client: false,
         caption: CaptionPress::default(),
         caption_serial: 0,
-        touch_clock: None,
+        touch_clock: Default::default(),
         touch_caption: None,
         touch_overlay_id: None,
         edge: None,

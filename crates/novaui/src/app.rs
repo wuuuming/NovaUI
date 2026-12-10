@@ -74,10 +74,10 @@ pub enum Event {
         id: Id,
         dy: f32,
     },
-    /// Single-finger touch scroll on an element with `wheel-events`.
+    /// A finger on an element with `scroll-events`, or on what it holds: it scrolls it.
     Scroll {
         id: Id,
-        phase: crate::anim::Scroll,
+        phase: Scroll,
     },
     DragStart {
         id: Id,
@@ -170,6 +170,19 @@ pub enum Event {
     WindowFocus(bool),
 }
 
+/// What a finger does to a `scroll-events` element (`Event::Scroll`), in the order it does it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scroll {
+    /// It went down: a scroll moving by itself stops where it is.
+    Hold,
+    /// It moved by this many dips (positive: down the window, the content with it, as
+    /// `Event::Wheel`'s `dy`).
+    Pan(f32),
+    /// It lifted, moving at this many dips a second (0: at rest, or called off): the content
+    /// goes on by itself from that speed.
+    Fling(f32),
+}
+
 /// A light-dismiss surface (a flyout, a menu) and the element it was opened from. A press
 /// outside every popup raises `PressOutside`; when that press lands on (or inside) a popup's
 /// anchor, it only dismisses: no `Click` follows, so pressing the button of an open flyout
@@ -201,8 +214,8 @@ pub struct Ui {
     pub(crate) hovered: Vec<Id>,
     pub(crate) target: Option<Id>,
     pub(crate) gesture: Pointer,
-    /// Single-primary touch gesture state and stack velocity ring.
-    pub(crate) touch: crate::input::Touch,
+    /// What a finger is doing (`touch.rs`).
+    pub(crate) touch: crate::touch::Touch,
     /// The middle button is down (see `Pointer`).
     pub(crate) middle_down: bool,
     /// `tree.removal_version` when dead ids were last dropped from the state below.
@@ -391,6 +404,7 @@ impl Ui {
     /// Takes the events waiting for the next dispatch (a headless driver delivering them
     /// itself, a test reading what input raised).
     pub fn take_events(&mut self) -> Vec<Event> {
+        self.follow_touch();
         std::mem::take(&mut self.events)
     }
 

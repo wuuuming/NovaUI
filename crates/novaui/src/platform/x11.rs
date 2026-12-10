@@ -773,7 +773,9 @@ struct XHost {
     focused: bool,
     pressed_in_client: bool,
     caption: CaptionPress,
-    touch_clock: Option<(c_ulong, f64)>,
+    touch_clock: super::linux::EventClock,
+    /// A touch pressed on the caption (its id and place): a move past the slop hands the
+    /// window to the window manager.
     touch_caption: Option<(u64, i32, i32)>,
     edge: Option<c_long>,
     sync_value: Option<x11_dl::sync::XSyncValue>,
@@ -806,7 +808,6 @@ impl runner::Host for XHost {
             }
             let mut resized = None;
             let mut bounds_changed = false;
-            let mut pending_touch_move: Option<(u64, f32, f32, f64)> = None;
             while (self.x.xl.XPending)(self.x.dpy) > 0 {
                 let mut ev: xlib::XEvent = std::mem::zeroed();
                 (self.x.xl.XNextEvent)(self.x.dpy, &mut ev);
@@ -829,31 +830,12 @@ impl runner::Host for XHost {
                         if !cookie.data.is_null() {
                             let dev = *(cookie.data as *const x11_dl::xinput2::XIDeviceEvent);
                             if dev.event == self.x.win {
-                                let now_s = self.t0.elapsed().as_secs_f64();
-                                let at = match self.touch_clock {
-                                    Some((m0, t0)) => {
-                                        let dt = (dev.time.wrapping_sub(m0) as i64) as f64 * 1e-3;
-                                        let est = t0 + dt;
-                                        if (est - now_s).abs() <= 0.5 {
-                                            est.max(0.0)
-                                        } else {
-                                            self.touch_clock = Some((dev.time, now_s));
-                                            now_s
-                                        }
-                                    }
-                                    None => {
-                                        self.touch_clock = Some((dev.time, now_s));
-                                        now_s
-                                    }
-                                };
+                                let at = self.touch_clock.at(dev.time as u32, self.t0.elapsed().as_secs_f64());
                                 let id = dev.detail as u32 as u64;
                                 let (fx, fy) = (dev.event_x as f32, dev.event_y as f32);
                                 let (ix, iy) = (fx.round() as i32, fy.round() as i32);
                                 match cookie.evtype {
                                     x11_dl::xinput2::XI_TouchBegin => {
-                                        if let Some((pid, px, py, pat)) = pending_touch_move.take() {
-                                            ui.input(Input::TouchMove { id: pid, x: px, y: py, at: pat });
-                                        }
                                         let hit = app.nc_hit(ui, ix, iy);
                                         let mut taken = false;
                                         if hit != NcHit::ClientControl {
@@ -876,14 +858,13 @@ impl runner::Host for XHost {
                                         let mut handed_to_wm = false;
                                         if let Some((cid, px, py)) = self.touch_caption {
                                             if cid == id {
-                                                let slop = (crate::input::TOUCH_SLOP_DIP * ui.scale()).round() as i32;
+                                                let slop = (crate::touch::TOUCH_SLOP_DIP * ui.scale()).round() as i32;
                                                 if !crate::input::within(
                                                     (ix, iy),
                                                     (px, py),
                                                     slop.max(crate::input::DRAG_SLOP),
                                                 ) {
                                                     self.touch_caption = None;
-                                                    pending_touch_move = None;
                                                     ui.input(Input::TouchCancel { id });
                                                     self.x.moveresize(px, py, 8);
                                                     handed_to_wm = true;
@@ -891,20 +872,10 @@ impl runner::Host for XHost {
                                             }
                                         }
                                         if !handed_to_wm {
-                                            if let Some((pid, _, py, pat)) = pending_touch_move.take() {
-                                                if pid == id {
-                                                    ui.touch_sample(pid, py, pat);
-                                                } else {
-                                                    ui.input(Input::TouchMove { id: pid, x: fx, y: py, at: pat });
-                                                }
-                                            }
-                                            pending_touch_move = Some((id, fx, fy, at));
+                                            ui.input(Input::TouchMove { id, x: fx, y: fy, at });
                                         }
                                     }
                                     x11_dl::xinput2::XI_TouchEnd => {
-                                        if let Some((pid, px, py, pat)) = pending_touch_move.take() {
-                                            ui.input(Input::TouchMove { id: pid, x: px, y: py, at: pat });
-                                        }
                                         if self.touch_caption.is_some_and(|(cid, ..)| cid == id) {
                                             self.touch_caption = None;
                                         }
@@ -1101,9 +1072,6 @@ impl runner::Host for XHost {
                     xlib::SelectionClear => self.x.clipboard = None,
                     _ => {}
                 }
-            }
-            if let Some((pid, px, py, pat)) = pending_touch_move.take() {
-                ui.input(Input::TouchMove { id: pid, x: px, y: py, at: pat });
             }
             // An ordinary window's bounds, for the app to keep (`Window::bounds`).
             if bounds_changed && self.overlay.is_none() {
@@ -1338,7 +1306,7 @@ fn host_loop(
             focused: false,
             pressed_in_client: false,
             caption: CaptionPress::default(),
-            touch_clock: None,
+            touch_clock: Default::default(),
             touch_caption: None,
             edge: None,
             sync_value: None,

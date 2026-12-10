@@ -17,9 +17,16 @@ An app implements `App`:
 ## Events
 
 Input arrives as `Event`s: `Click` (with the element's action), `Hover`, `Pressed`, `DragStart`, `Drag`,
-`DragEnd`, `DragCancel`, `Wheel`, `Key`, `Edit`, `Submit`, `Cancel` and `Blur` from a text field,
-`PressOutside` when a press lands outside an open flyout, and more. Elements say what they want
-to hear: `on-click`, `hover-events`, `press-events`, `drag-events`, `wheel-events`.
+`DragEnd`, `DragCancel`, `Wheel`, `Scroll`, `Key`, `Edit`, `Submit`, `Cancel` and `Blur` from a text
+field, `PressOutside` when a press lands outside an open flyout, and more. Elements say what they
+want to hear: `on-click`, `hover-events`, `press-events`, `drag-events`, `wheel-events`,
+`scroll-events`.
+
+A finger raises the events a mouse does: a tap is a `Click`, a finger held still a `RightClick`,
+and one moved over a `drag-events` element drags it (`touch-drag` says how: `now`, from the press
+on; `x`, along x only; `none`, not at all). Moved inside a `scroll-events` element it raises
+`Scroll` instead, which `widgets::scroll::Scroller` answers as it answers the wheel: the content
+follows the finger and runs on when it lifts.
 
 **Messages** are the app's own values. A handle is made with one and delivers it as
 `Event::Message`:

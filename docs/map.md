@@ -114,14 +114,15 @@ elements on an evicted page repaint (`take_stale`); a full reset when nothing ca
 | `runner.rs` | the turn: `Host` (a platform's parts), `start`, `turn`, `Pacer`, `deliver`, `flush`, `draw` |
 | `sched.rs` | `Phase`; `Timer`, `Ticker`, `Subscription`/`Subscribers`, `Task`/`Cancel`/`Priority`, `Queue`, `Waker`, `Pool` (workers) |
 | `model.rs` | `Model<T>`: a value with a version and subscribers |
-| `input.rs` | `Input` (what hosts send, including raw touch), `Mods`, `DRAG_SLOP`, `TOUCH_SLOP_DIP`; pointer and single-primary touch state machines (`Pointer`, `Touch`), long-press (`RightClick`), axis arbitration, velocity ring; hover, press, drag, wheel, scroll, keys, popups' outside press |
+| `input.rs` | `Input` (what hosts send), `Mods`, `DRAG_SLOP`; the pointer state machine (`Pointer`); hover, press, drag, wheel, keys, popups' outside press |
+| `touch.rs` | one finger's gesture (`Touch`): a contact's `Input::Touch*` into the clicks, drags and `RightClick` a mouse raises, and into `Event::Scroll`; what a finger scrolls and drags is the sheet's (`scroll-events`, `touch-drag`); `Ui::scroll_moves` |
 | `focus.rs` | the keyboard focus on `Ui`: `set_focus`, Tab stops (a list one stop), keys for the focus (press, step a slider, move along a list), the focus visual's on/off, a popup's focus back to its anchor |
 | `access.rs` | the accessibility tree (AccessKit): `Bridge` (a host's adapter and what the client has), nodes from elements, incremental updates from `Tree::access_touched`, requests as input; `Shared` / `Handler` for the adapter's threads |
 | `semantics.rs` | `Role`, `Semantics` (role, label, focusable, `Range`): what an element is to the keyboard and to assistive clients |
 | `element.rs` | `Tree`, `Id`, `El`, `State`, `Listen`, `FrameStats`; layout, positions, groups, layers, paint, damage, tweens, exits, images' lifetimes, hit tests |
 | `style.rs` | `Layout`, `Visual`, `Content` and its parts, `Material`, `Shadow`, `Cursor`, `Units` |
 | `geom.rs` | `Rect`, `Color`, `Damage`, `erf` |
-| `anim.rs` | `Prop`, `Ease` (including `Carry`, `Decay`), `Scroll`, `Tween` (an eased value of time), `Glide` + `GlideSkin` (uncapped wheel acceleration, 1:1 touch pan, memoryless exponential fling), `Then`, `Pose`, `Anim` (an element's tween) |
+| `anim.rs` | `Prop`, `Ease`, `Tween` (an eased value of time), `Glide` + `GlideSkin` (a scroll offset's motion: glided to, wheeled, panned, flung), `Then`, `Pose`, `Anim` (an element's tween) |
 | `dsl.rs`, `dsl/units.rs` | lexer, parser, `Sheet`, `Doc`, expressions (`Eval`), `Profile`/`parse_fragment`, property table (`apply`); per-unit text programs (registers resolved at mount, segmentation kept until the text or timing changes, results written into the text's `Units`) |
 | `dsl/reload.rs` | debug builds: `Doc::watch`, live reload (each build made again aside from the old and the new sheet, merged three ways into the live elements) |
 | `dev.rs` | debug builds: element labels and last damage (`TreeDev`), the inspector (F12) and the reload banner (`Dev`) |
@@ -135,7 +136,7 @@ elements on an evicted page repaint (`take_stale`); a full reset when nothing ca
 | `image/gainmap.rs` | gain-map JPEG (Ultra HDR): find the gain map and its `hdrgm` metadata, the HDR rendition for a headroom, half floats |
 | `theme.rs` | `Theme` tokens; `winui_dark`, `material3_dark`/`light`; process-global `install`/`current` |
 | `i18n.rs` | `Strings`: tables per locale, fallback, `{name}` arguments, prefixes for plugins |
-| `widgets/` | `Flyout` + `Place` (placement, enter/exit, rail), `VirtualList` (rows by place, reused; a carried place and rows giving way), `Scrollbar` (its expansion a `Tween`), `TextEdit` (`text_field.rs`), `switch`, `qr` |
+| `widgets/` | `Flyout` + `Place` (placement, enter/exit, scroll), `VirtualList` (rows by place, reused; a carried place and rows giving way), `Scroller` (what scrolls one thing: its `Glide`, its rail, and what a wheel, a finger and the rail do to them) and `Scrollbar` (the rail's mechanics, its expansion a `Tween`), `TextEdit` (`text_field.rs`), `switch`, `qr` |
 | `trace.rs` | `NOVAUI_TRACE` per-second and per-turn lines, stall count, GPU time per frame (`Backend::gpu_frames`), counting allocator |
 | `audit.rs` | `contract!` checks, on in debug or with `NOVAUI_AUDIT=1` |
 | `error.rs` | `Error` (`Parse`, `Platform`) |
@@ -180,10 +181,11 @@ what a mechanism lives as long as; thread is where it runs.
 | Layer | `Tree::set_promoted`, `Layer` | an element · UI | opacity and motion composited without re-raster; material plates | an element |
 | Damage | `geom.rs` `Damage`, `Tree::damage_in`, `widen_for_materials` | a frame · UI | what to redraw and present (≤ 8 rects) | a rect |
 | Tween | `anim::Tween` (a value of time: `at`, `done`, `retarget`); `Anim` = an element's prop + a `Tween`, `Tree::animate` | its holder · UI | an eased value from a to b over d s: element properties (opacity, X, Y, scale, scroll, fg alpha) through the tree; any other (a scrollbar's expansion, an app's motion) held by its owner, who asks for a frame while it is not done | a `Prop` or a holder, an `Ease` |
-| Scroll motion | `anim::Glide` (`to`, `wheel`, `notch`, `pan`, `fling`, `touch`, `hold`, `jump`) on a `GlideSkin` (`STANDARD`: 3 ms a dip, 80 to 400 ms, cubic ease-out; uncapped consecutive wheel acceleration; `Ease::Carry` for wheel momentum, `Ease::Decay` for touch inertia) | its holder · UI | every scrolled offset moves the same way: wheel notches, 1:1 touch pan and exponential-decay fling (`Event::Scroll`), fling catch (`Ui::catch_scroll`), reveals, and page glides; `Scrollbar::hold_step` accelerates track long-presses to the finger | a holder, a `GlideSkin` |
+| Scroll | `widgets::scroll::Scroller` (`event`, `to`, `jump`, `keep`, `sync_rail`) over `anim::Glide` on a `GlideSkin` (`STANDARD`: 3 ms a dip, 80 to 400 ms, cubic ease-out; quick notches the same way compound; a new end mid-way taken on at the speed it has, `Ease::Carry`; a fling slows by `Ease::Decay`) and `Scrollbar` | its holder · UI | everything that scrolls moves the same way: a wheel notch, a reveal and a page from the rail glide; a finger pans it and flings it (`Event::Scroll`), and one landing on it while it moves stops it (`Ui::scroll_moves`); a dragged thumb, a new content and a resize jump; a held track runs it toward the pointer. The holder says how far it reaches, puts the content at `at(now)` and asks for frames while not `done` (`Flyout`'s rows; an app's lists and pages) | a holder; its host element's `wheel-events`, `scroll-events` |
 | Enter/exit | `Tree::enter`/`exit`/`leaving`, `Pose` | an element · UI | appear and disappear motions; hide or keep at the end | a `Pose`, `Then` |
 | Popups | `Ui::add_popup`/`remove_popup`, `input.rs` | the window · UI | outside press closes, anchor press swallowed | an element and anchor |
-| Pointer & touch gestures | `input.rs` `Pointer`, `Touch` | the window · UI | mouse click/double-click/drag/select; single-primary raw touch (`WM_POINTER*`, `wl_touch`, XI 2.2) with 8-dip slop, 80 ms press delay in scrollables, 500 ms long-press (`RightClick`), range-slider vs scroll arbitration, 90 ms horizon least-squares fling velocity, hover cleared on lift | listen flags, `Semantics::range` |
+| Pointer gestures | `input.rs` `Pointer` | the window · UI | click, double click, drag with slop, capture, cancel, select in a field | listen flags |
+| Touch gestures | `touch.rs` `Touch` | the window · UI | one finger (`WM_POINTER*`, `wl_touch`, XInput 2.2): a tap is a click, two a double click; a finger held still half a second is `RightClick`; moved past 8 dips it drags a `drag-events` element as its `touch-drag` says, or pans the `scroll-events` element around it; a press inside a scroller shows after 80 ms; the fling's speed is the least-squares line through the last 90 ms; no hover | `scroll-events`, `touch-drag` |
 | Accessibility tree | `access.rs` `Bridge` in each host (`runner::Host::access`); `Tree::access_touch` in the setters | the window · UI (adapters' handlers: their threads → a wake) | screen readers: nodes, names, values, focus, live regions; their presses, focus, values as input | `Semantics`, the elements' actions and text |
 | Keyboard focus | `focus.rs` on `Ui`; `El::focusable`, the focus visual in `Tree::record` | the window · UI | Tab order, a list as one stop, Enter / Space press, a slider stepped (`Event::Value`), `Reveal`, popups holding Tab | `Semantics` (role, focusable, range) |
 | Text editing | `widgets/text_field.rs` (caret x from `Text::carets`) | an edit element · UI | caret and selection by grapheme cluster, words, IME composition, clipboard, actions on edit/submit/cancel | an element |
@@ -215,7 +217,8 @@ what a mechanism lives as long as; thread is where it runs.
 | Clips, corners, frame stroke, expose | `element.rs`, `primitive.rs` | `damage_render/clip_reuse.rs`, `corners.rs`, `frame_stroke.rs`, `expose_present.rs` |
 | Materials (acrylic) | `element.rs` record, backends' backdrop | `damage_render/materials.rs` |
 | Performance budgets | whole frame | `damage_render/perf_core.rs` |
-| Hover, press, drag, capture, touch | `input.rs`, `anim.rs`, `widgets/scroll.rs` | `input/hover_occlusion.rs`, `press_events.rs`, `pointer_release.rs`, `touch.rs` |
+| Hover, press, drag, capture | `input.rs` | `input/hover_occlusion.rs`, `press_events.rs`, `pointer_release.rs` |
+| Touch, scrolling | `touch.rs`, `anim.rs`, `widgets/scroll.rs` | `input/touch.rs` |
 | Keyboard focus | `focus.rs`, `semantics.rs` | `input/keyboard_focus.rs` |
 | Accessibility tree | `access.rs` | unit tests in `access.rs` |
 | Switch, virtual list, scrollbar | `widgets/` | `input/switch_motion.rs`, `virtual_list.rs`; `scroll.rs` unit test |

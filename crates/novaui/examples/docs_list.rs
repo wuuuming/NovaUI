@@ -1,12 +1,13 @@
-//! VirtualList with a Scrollbar: 100 000 rows, of which a screenful exist. The wheel and the rail
-//! both move one offset; the list moves its live rows (no layout), the rail follows.
+//! VirtualList with a Scroller: 100 000 rows, of which a screenful exist. The wheel, a finger and
+//! the rail all move one offset (`Scroller::event`); the list moves its live rows (no layout),
+//! the rail follows.
 //!
 //! `cargo run -p novaui --example docs_list`
 use novaui::dsl::{parse, Doc};
 use novaui::platform::{self, Options};
 use novaui::sched::{Ticker, Timer};
 use novaui::widgets::list::VirtualList;
-use novaui::widgets::scroll::{Parts, Range, Scrollbar, Skin};
+use novaui::widgets::scroll::{Parts, Scroller, Skin};
 use novaui::{App, Content, Ease, Event, Layout, NcHit, TextContent, Ui, Visual};
 
 const SHEET: &str = include_str!("docs_list.nui");
@@ -18,7 +19,7 @@ struct Rail;
 pub struct Demo {
     doc: Doc,
     list: VirtualList,
-    rail: Scrollbar,
+    scroll: Scroller,
     ticker: Ticker,
     timer: Timer,
 }
@@ -30,12 +31,19 @@ impl Demo {
         let root = ui.tree.root();
         doc.build(ui, root).expect("docs_list.nui builds");
         let list = VirtualList::new(doc.id("view"), doc.num("pitch"));
-        Demo { doc, list, rail: Scrollbar::default(), ticker: ui.ticker(Rail), timer: ui.timer(Rail) }
+        Demo { doc, list, scroll: Scroller::default(), ticker: ui.ticker(Rail), timer: ui.timer(Rail) }
+    }
+
+    /// How far the list scrolls: its rows' height less the viewport's.
+    fn reach(&self, ui: &Ui) -> f32 {
+        let (_, h) = ui.tree.size(self.list.viewport);
+        (COUNT as f32 * self.list.pitch - h).max(0.0)
     }
 
     /// The live rows for the current offset: new rows are made, rows coming into view filled.
     fn sync_list(&mut self, ui: &mut Ui) {
         let view = self.list.viewport;
+        self.list.offset = self.scroll.at(ui.now());
         self.list.sync(
             ui,
             COUNT,
@@ -64,8 +72,10 @@ impl Demo {
         let parts =
             Parts { root: self.doc.id("rail"), track: self.doc.id("rail-track"), thumb: self.doc.id("rail-thumb") };
         let (_, h) = ui.tree.size(self.list.viewport);
-        let range = Range { viewport: h, content: COUNT as f32 * self.list.pitch, offset: self.list.offset };
-        let wake = self.rail.sync(ui, parts, range, skin, true, 1.0);
+        let reach = self.reach(ui);
+        let wake = self.scroll.sync_rail(ui, parts, h, (0.0, reach), skin, true, 1.0);
+        // A frame while the offset glides, too.
+        let wake = if self.scroll.done(ui.now()) { wake } else { Some(ui.now()) };
         match wake {
             Some(t) if t <= ui.now() => self.ticker.start(),
             Some(t) => {
@@ -84,30 +94,16 @@ impl App for Demo {
     }
 
     fn event(&mut self, ui: &mut Ui, ev: Event) {
-        let rail = self.doc.id("rail");
-        let offset = match ev {
-            Event::Wheel { dy, .. } => {
-                self.list.wheel(dy);
-                None
-            }
-            Event::DragStart { id, y, .. } if id == rail => {
-                self.rail.press((y - ui.tree.rect(rail).y) as f32 / ui.scale());
-                None
-            }
-            Event::Drag { id, y, .. } if id == rail => self.rail.drag((y - ui.tree.rect(rail).y) as f32 / ui.scale()),
-            Event::DragEnd { id, y, .. } if id == rail => {
-                self.rail.release((y - ui.tree.rect(rail).y) as f32 / ui.scale())
-            }
-            Event::DragCancel { id } if id == rail => {
-                self.rail.cancel();
-                None
-            }
-            Event::Hover { id, .. } if id == rail => None,
-            Event::Message(m) if m.is::<Rail>() => None,
-            _ => return,
+        let (view, rail) = (self.list.viewport, self.doc.id("rail"));
+        let reach = self.reach(ui);
+        let scrolled = self.scroll.event(ui, view, Some(rail), (0.0, reach), &ev);
+        let rail_changed = match ev {
+            Event::Hover { id, .. } => id == rail,
+            Event::Message(m) => m.is::<Rail>(),
+            _ => false,
         };
-        if let Some(offset) = offset {
-            self.list.offset = offset;
+        if !scrolled && !rail_changed {
+            return;
         }
         self.sync_list(ui);
     }

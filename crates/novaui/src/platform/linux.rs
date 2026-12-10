@@ -28,6 +28,28 @@ impl HostWake {
     }
 }
 
+/// A display server's event times (milliseconds from an origin of its own, wrapping) on the
+/// host's clock. Events are read a turn's worth at a time, so the time they are read at says
+/// little about how far apart they happened; their own times do (a fling's velocity). The
+/// first event anchors the server's clock to the host's, and one that lands more than half a
+/// second from now anchors it again (the server's clock wrapped, or the two drifted).
+#[derive(Default)]
+pub(super) struct EventClock(Option<(u32, f64)>);
+
+impl EventClock {
+    /// The host time (s) of an event stamped `ms`, read at `now`.
+    pub(super) fn at(&mut self, ms: u32, now: f64) -> f64 {
+        if let Some((ms0, t0)) = self.0 {
+            let at = t0 + f64::from(ms.wrapping_sub(ms0) as i32) * 1e-3;
+            if (at - now).abs() <= 0.5 {
+                return at.max(0.0);
+            }
+        }
+        self.0 = Some((ms, now));
+        now
+    }
+}
+
 /// Keysym → the key code `Ui` and apps match on (`input::key`).
 pub fn vk(sym: c_ulong) -> Option<u32> {
     use crate::input::key;
