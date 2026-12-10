@@ -1467,11 +1467,11 @@ impl runner::Host for WlHost {
         }
         // Raw Wayland touch (`wl_touch`): subpixel coordinates + libinput timestamps, coalesced per turn.
         let touches = std::mem::take(&mut self.st.p.touch);
-        for idx in 0..touches.len() {
+        for touch in touches {
             let now_s = self.t0.elapsed().as_secs_f64();
             let phys_f = |v: f64| (v * f64::from(s)) as f32;
             let uid_of = |tid: i32| tid as u32 as u64;
-            match touches[idx] {
+            match touch {
                 TouchRaw::Down { id, lx, ly, time, serial } => {
                     let (x, y) = (phys(lx), phys(ly));
                     let hit = app.nc_hit(ui, x, y);
