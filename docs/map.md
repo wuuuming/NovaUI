@@ -16,11 +16,11 @@ app (implements App)            init · event(ui, Event) · after_layout · nc_h
      │  each turn: runner::begin → (host events) → runner::deliver → requests → runner::draw
      ├─ Ui (app.rs)             the app's handle: tree, window, events, focus, popups, sched, strings
      │   ├─ sched.rs            timers, tickers, model subscriptions, worker tasks, wakers, phases
-     │   ├─ dsl.rs (+dsl/units) .nui sheets → Doc: elements, bindings, expressions, fragments
+     │   ├─ dsl.rs (+dsl/)      .nui sheets → Doc: elements, bindings, expressions, fragments
      │   └─ widgets/            Flyout, VirtualList, Scrollbar, TextEdit, switch, qr
-     └─ Tree (element.rs)       elements, Taffy layout, positions, layers, groups, paint lists,
+     └─ Tree (element.rs, element/) elements, Taffy layout, positions, layers, groups, paint lists,
          │                      damage, tweens, exits, image lifetimes, hit testing
-         ├─ text.rs             fonts, fallback, line layout, glyph atlas (also icons and paths)
+         ├─ text.rs (+text/)    fonts, fallback, line layout, glyph atlas (also icons and paths)
          │   └─ text/shape.rs   runs by face, script and bidi level; harfrust shaping; breaks
          ├─ image/              ImageHandle interning, decode, resample, effects
          └─ render/             Backend trait; batch.rs (shared GPU encoding)
@@ -119,14 +119,25 @@ elements on an evicted page repaint (`take_stale`); a full reset when nothing ca
 | `focus.rs` | the keyboard focus on `Ui`: `set_focus`, Tab stops (a list one stop), keys for the focus (press, step a slider, move along a list), the focus visual's on/off, a popup's focus back to its anchor |
 | `access.rs` | the accessibility tree (AccessKit): `Bridge` (a host's adapter and what the client has), nodes from elements, incremental updates from `Tree::access_touched`, requests as input; `Shared` / `Handler` for the adapter's threads |
 | `semantics.rs` | `Role`, `Semantics` (role, label, focusable, `Range`): what an element is to the keyboard and to assistive clients |
-| `element.rs` | `Tree`, `Id`, `El`, `State`, `Listen`, `FrameStats`; layout, positions, groups, layers, paint, damage, tweens, exits, images' lifetimes, hit tests |
+| `element.rs` | `Tree`, `Id`, `El`, `State`, `Listen`, `FrameStats`; the tree's storage and structure, accessibility tracking, images' lifetimes, the window's size |
+| `element/setters.rs` | what an app writes to an element (layout, look, content, state, what it listens for), each flagging only what must be redone |
+| `element/motion.rs` | tweens started, turned and stopped; entrances and exits; each frame's step |
+| `element/frame.rs` | deadlines, damage, layout, positions, groups, layers, display lists, and the frame driver (`Tree::frame`) |
+| `element/hit.rs` | hit tests, ancestors |
 | `style.rs` | `Layout`, `Visual`, `Content` and its parts, `Material`, `Shadow`, `Cursor`, `Units` |
 | `geom.rs` | `Rect`, `Color`, `Damage`, `erf` |
 | `anim.rs` | `Prop`, `Ease`, `Tween` (an eased value of time), `Glide` + `GlideSkin` (a scroll offset's motion: glided to, wheeled, panned, flung), `Then`, `Pose`, `Anim` (an element's tween) |
-| `dsl.rs`, `dsl/units.rs` | lexer, parser, `Sheet`, `Doc`, expressions (`Eval`), `Profile`/`parse_fragment`, property table (`apply`); per-unit text programs (registers resolved at mount, segmentation kept until the text or timing changes, results written into the text's `Units`) |
+| `dsl.rs` | `Val`, `Sheet`, `Doc` (elements built, bindings, `let`s and latches, tweens, fragments adopted) |
+| `dsl/parse.rs` | lexer, parser, components' expansion, `Profile`/`parse_fragment` |
+| `dsl/eval.rs` | expressions (`Eval`, `Cond`, the math functions) |
+| `dsl/apply.rs` | the property table (`apply`) and what it resolves against the sheet's tokens (colours, numbers, lengths, type, shadows) |
+| `dsl/units.rs` | per-unit text programs (registers resolved at mount, segmentation kept until the text or timing changes, results written into the text's `Units`) |
 | `dsl/reload.rs` | debug builds: `Doc::watch`, live reload (each build made again aside from the old and the new sheet, merged three ways into the live elements) |
 | `dev.rs` | debug builds: element labels and last damage (`TreeDev`), the inspector (F12) and the reload banner (`Dev`) |
-| `text.rs` | font loading (bundle, `NOVAUI_FONTS`, the system's by family name), fallback order (per grapheme cluster), measure, line breaking and layout in visual order, carets, glyph atlas, icon and path marks, `FontMetrics` |
+| `text.rs` | `Text` (the cache of shaped texts and paragraphs), styles, measure, glyph primitives, icon and path marks |
+| `text/fonts.rs` | font loading (bundle, `NOVAUI_FONTS`, the system's by family name), fallback order (per grapheme cluster), `FontMetrics` |
+| `text/layout.rs` | line breaking and layout in visual order, carets |
+| `text/atlas.rs` | the glyph atlas (pages, slots, eviction) |
 | `text/shape.rs` | `Shaper` (harfrust plans per face, script, direction), `Shaped` (glyphs in ems, runs, clusters with UAX #14 break opportunities, paragraphs' levels), bidi levels (UAX #9), `visual` (a line's runs in visual order, L2) |
 | `font_scan.rs` | system font enumeration by name tables (`system_fonts`); OS/2 coverage hints for the fallback chain; Linux font directories |
 | `vector.rs` | SVG path parsing (bounded) and A8 rasterising for `Path` |
