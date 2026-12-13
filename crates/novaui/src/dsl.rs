@@ -213,10 +213,18 @@ impl Records {
         dead
     }
 
-    /// A property written as an expression is kept (the index is made again).
+    /// A property written as an expression is kept; an existing binding index is updated in place.
     fn push_prop(&mut self, p: DynProp) {
+        if let Some(ix) = &mut self.bind_index {
+            let idx = self.dyn_props.len() as u32;
+            for b in &p.binds {
+                let v = ix.entry(b.clone()).or_default();
+                if v.last() != Some(&idx) {
+                    v.push(idx);
+                }
+            }
+        }
         self.dyn_props.push(p);
-        self.bind_index = None;
     }
 
     /// The expressions, taken to be gone through (`put_props` gives them back).
@@ -234,7 +242,7 @@ impl Records {
 }
 
 pub struct Doc {
-    pub(crate) sheet: Sheet,
+    pub(crate) sheet: std::rc::Rc<Sheet>,
     /// What it keeps about the elements it built.
     rec: Records,
     values: HashMap<String, Val>,
@@ -508,6 +516,14 @@ struct Tween {
     k: f32,
 }
 
+/// Shared instantiation context: the sheet being read, the parameter bindings and the id prefix.
+#[derive(Clone, Copy)]
+struct Inst<'a> {
+    sheet: &'a Sheet,
+    env: &'a HashMap<String, Val>,
+    prefix: Option<&'a str>,
+}
+
 mod apply;
 mod eval;
 mod parse;
@@ -549,7 +565,7 @@ impl Doc {
     }
     pub fn new(sheet: Sheet) -> Self {
         Doc {
-            sheet,
+            sheet: std::rc::Rc::new(sheet),
             rec: Records::default(),
             values: HashMap::default(),
             hit: Vec::new(),
@@ -648,8 +664,8 @@ impl Doc {
 
     /// Evaluates the lets and latches in order; the names whose value moved go to `moved`.
     fn eval_decls(&mut self, mut moved: Option<&mut HashSet<String>>) {
-        let decls = std::mem::take(&mut self.sheet.decls);
-        for d in &decls {
+        let sheet = std::rc::Rc::clone(&self.sheet);
+        for d in &sheet.decls {
             let (n, v) = match d {
                 Decl::Let(n, e) => (n, self.eval_ex(e, site_of(n))),
                 Decl::Latch(n, enter, keep) => {
@@ -666,7 +682,6 @@ impl Doc {
                 self.lets.insert(n.clone(), v);
             }
         }
-        self.sheet.decls = decls;
     }
 
     /// Every expression and unit program is evaluated afresh at the next update, no tween
@@ -810,9 +825,11 @@ impl Doc {
     fn build_roots(&mut self, ui: &mut Ui, parent: Id) -> Result<(), Error> {
         self.set_window(ui);
         self.eval_decls(None);
-        let roots = self.sheet.roots.clone();
-        for n in &roots {
-            self.inst(ui, parent, n, &HashMap::default(), None)?;
+        let sheet = std::rc::Rc::clone(&self.sheet);
+        let empty = HashMap::default();
+        let ctx = Inst { sheet: &sheet, env: &empty, prefix: None };
+        for n in &sheet.roots {
+            self.inst(ui, parent, n, &ctx)?;
         }
         Ok(())
     }
@@ -854,10 +871,11 @@ impl Doc {
         args: &[Val],
         prefix: &str,
     ) -> Result<Id, Error> {
-        let comp = self.sheet.components.get(name).cloned().ok_or(Error::parse(0, format!("no component {name}")))?;
+        let sheet = std::rc::Rc::clone(&self.sheet);
+        let comp = sheet.components.get(name).ok_or(Error::parse(0, format!("no component {name}")))?;
         let env: HashMap<String, Val> = comp.params.iter().cloned().zip(args.iter().cloned()).collect();
-        self.inst_body(ui, parent, at, &comp.body, &env, Some(prefix))?
-            .ok_or(Error::parse(0, format!("component {name} is empty")))
+        let ctx = Inst { sheet: &sheet, env: &env, prefix: Some(prefix) };
+        self.inst_body(ui, parent, at, &comp.body, &ctx)?.ok_or(Error::parse(0, format!("component {name} is empty")))
     }
 
     /// Builds a component's body under `parent` (from `at`, or last), each root in order;
@@ -869,12 +887,11 @@ impl Doc {
         parent: Id,
         at: Option<usize>,
         body: &[Node],
-        env: &HashMap<String, Val>,
-        prefix: Option<&str>,
+        ctx: &Inst<'_>,
     ) -> Result<Option<Id>, Error> {
         let mut first = None;
         for (k, n) in body.iter().enumerate() {
-            let id = self.inst_at(ui, parent, at.map(|a| a + k), n, env, prefix)?;
+            let id = self.inst_at(ui, parent, at.map(|a| a + k), n, ctx)?;
             first.get_or_insert(id);
         }
         Ok(first)
@@ -957,16 +974,17 @@ impl Doc {
                 line: n.line,
             }
         }
+        let sheet = std::rc::Rc::make_mut(&mut self.sheet);
         for (n, st) in &styles {
             let st = st.iter().map(|(k, v)| fix_prop(k, v, &key, action_prefix)).collect();
-            self.sheet.styles.insert(rename(n), st);
+            sheet.styles.insert(rename(n), st);
         }
         for (n, c) in &frag.components {
             let body = c.body.iter().map(|b| fix(b, &key, action_prefix, &frag.components)).collect();
             // `$param` in the body was renamed with every other binding: the parameter is too,
             // so an argument still reaches it.
             let params = c.params.iter().map(|p| rename(p)).collect();
-            self.sheet.components.insert(rename(n), Component { params, body });
+            sheet.components.insert(rename(n), Component { params, body });
         }
         Adopted { key }
     }
@@ -986,13 +1004,13 @@ impl Doc {
         scope: &str,
     ) -> Result<Id, Error> {
         let name = a.name(component);
-        let comp =
-            self.sheet.components.get(&name).cloned().ok_or(Error::parse(0, format!("no component {component}")))?;
+        let sheet = std::rc::Rc::clone(&self.sheet);
+        let comp = sheet.components.get(&name).ok_or(Error::parse(0, format!("no component {component}")))?;
         let mut env: HashMap<String, Val> = comp.params.iter().cloned().zip(args.iter().cloned()).collect();
         // Every binding the fragment names (renamed under its key by `adopt`) maps to the
         // instance's own name. Nested components inherit these (`inst_at`).
         let pre = under(&a.key, "");
-        for n in comp_binds(&self.sheet, &name) {
+        for n in comp_binds(&sheet, &name) {
             if comp.params.contains(&n) {
                 continue;
             }
@@ -1000,7 +1018,8 @@ impl Doc {
                 env.insert(n.clone(), Val::Bind(format!("{scope}/{tail}")));
             }
         }
-        self.inst_body(ui, parent, at, &comp.body, &env, Some(scope))?
+        let ctx = Inst { sheet: &sheet, env: &env, prefix: Some(scope) };
+        self.inst_body(ui, parent, at, &comp.body, &ctx)?
             .ok_or(Error::parse(0, format!("component {component} is empty")))
     }
 
@@ -1019,8 +1038,9 @@ impl Doc {
     /// Forgets the styles, components and binding values taken in under `key` (`adopt`).
     fn forget_key(&mut self, key: &str) {
         let pre = under(key, "");
-        self.sheet.styles.retain(|k, _| !k.starts_with(&pre));
-        self.sheet.components.retain(|k, _| !k.starts_with(&pre));
+        let sheet = std::rc::Rc::make_mut(&mut self.sheet);
+        sheet.styles.retain(|k, _| !k.starts_with(&pre));
+        sheet.components.retain(|k, _| !k.starts_with(&pre));
         self.values.retain(|k, _| !k.starts_with(&pre));
     }
 
@@ -1096,34 +1116,20 @@ impl Doc {
     }
 
     #[cfg_attr(any(debug_assertions, test), track_caller)]
-    fn inst(
-        &mut self,
-        ui: &mut Ui,
-        parent: Id,
-        n: &Node,
-        env: &HashMap<String, Val>,
-        prefix: Option<&str>,
-    ) -> Result<Id, Error> {
-        self.inst_at(ui, parent, None, n, env, prefix)
+    fn inst(&mut self, ui: &mut Ui, parent: Id, n: &Node, ctx: &Inst<'_>) -> Result<Id, Error> {
+        self.inst_at(ui, parent, None, n, ctx)
     }
 
     #[cfg_attr(any(debug_assertions, test), track_caller)]
-    fn inst_at(
-        &mut self,
-        ui: &mut Ui,
-        parent: Id,
-        at: Option<usize>,
-        n: &Node,
-        env: &HashMap<String, Val>,
-        prefix: Option<&str>,
-    ) -> Result<Id, Error> {
+    fn inst_at(&mut self, ui: &mut Ui, parent: Id, at: Option<usize>, n: &Node, ctx: &Inst<'_>) -> Result<Id, Error> {
+        let Inst { sheet, env, prefix } = *ctx;
         let full_id = n.id.as_ref().map(|i| match prefix {
             Some(p) if !p.is_empty() => format!("{p}.{i}"),
             _ => i.clone(),
         });
         // A component instance.
-        if let Some(comp) = self.sheet.components.get(&n.kind).cloned() {
-            let args: Vec<Val> = n.args.iter().map(|a| subst(a, env)).collect();
+        if let Some(comp) = sheet.components.get(&n.kind) {
+            let args: Vec<Val> = n.args.iter().map(|a| subst(a, env).into_owned()).collect();
             let mut cenv: HashMap<String, Val> = comp.params.iter().cloned().zip(args).collect();
             // An adopted fragment's instance bindings (`instantiate_scoped`) reach its nested
             // components; a host's own names never start with `~`.
@@ -1135,12 +1141,13 @@ impl Doc {
             for (k, v) in &n.props {
                 // `name: value` on an instance passes a parameter by name…
                 if comp.params.contains(k) {
-                    cenv.insert(k.clone(), subst(v, env));
+                    cenv.insert(k.clone(), subst(v, env).into_owned());
                 }
             }
             let child_prefix = full_id.clone().or(prefix.map(str::to_string));
+            let child_ctx = Inst { sheet, env: &cenv, prefix: child_prefix.as_deref() };
             let first = self
-                .inst_body(ui, parent, at, &comp.body, &cenv, child_prefix.as_deref())?
+                .inst_body(ui, parent, at, &comp.body, &child_ctx)?
                 .ok_or(Error::parse(n.line, format!("component {} is empty", n.kind)))?;
             #[cfg(any(debug_assertions, test))]
             {
@@ -1153,11 +1160,11 @@ impl Doc {
             // …other props style the component's root, and children are appended to it.
             for (k, v) in &n.props {
                 if !comp.params.contains(k) {
-                    self.prop(ui, first, k, &subst(v, env), n.line)?;
+                    self.prop(ui, sheet, first, k, &subst(v, env), n.line)?;
                 }
             }
             for c in &n.children {
-                self.inst(ui, first, c, env, prefix)?;
+                self.inst(ui, first, c, ctx)?;
             }
             return Ok(first);
         }
@@ -1179,19 +1186,19 @@ impl Doc {
         // only what the mount was offered.
         let mounted = prefix.is_some_and(adopted_name);
         if mounted {
-        } else if let Some(st) = self.sheet.styles.get(&n.kind).cloned() {
-            for (k, v) in &st {
-                self.prop(ui, id, k, &subst(v, env), n.line)?;
+        } else if let Some(st) = sheet.styles.get(&n.kind) {
+            for (k, v) in st {
+                self.prop(ui, sheet, id, k, &subst(v, env), n.line)?;
             }
         }
         for c in &n.classes {
-            let st = self.sheet.styles.get(c).cloned().ok_or(Error::parse(n.line, format!("no style .{c}")))?;
-            for (k, v) in &st {
-                self.prop(ui, id, k, &subst(v, env), n.line)?;
+            let st = sheet.styles.get(c).ok_or(Error::parse(n.line, format!("no style .{c}")))?;
+            for (k, v) in st {
+                self.prop(ui, sheet, id, k, &subst(v, env), n.line)?;
             }
         }
         for (k, v) in &n.props {
-            self.prop(ui, id, k, &subst(v, env), n.line)?;
+            self.prop(ui, sheet, id, k, &subst(v, env), n.line)?;
         }
         if n.kind == "Edit" {
             let hint = n.props.iter().find(|(k, _)| k == "hint").and_then(|(_, v)| hint_text(ui, &subst(v, env)));
@@ -1205,25 +1212,27 @@ impl Doc {
                 _ => TextContent { size: 14.0, line: 20.0, ..Default::default() },
             };
             let fg = ui.tree.el(id).visual().fg;
-            let hint_fg = resolve_color(&self.sheet, &Val::Ident("text-secondary".into())).unwrap_or(fg);
+            let hint_fg = resolve_color(sheet, &Val::Ident("text-secondary".into())).unwrap_or(fg);
             ui.make_edit(id, tc, fg, hint_fg, hint.as_deref().unwrap_or(""));
-            let selects =
-                n.props.iter().any(|(k, v)| k == "select-on-focus" && matches!(subst(v, env), Val::Bool(true)));
+            let selects = n
+                .props
+                .iter()
+                .any(|(k, v)| k == "select-on-focus" && matches!(subst(v, env).as_ref(), Val::Bool(true)));
             ui.set_edit_select_on_focus(id, selects);
-            let action = n.props.iter().find(|(k, _)| k == "on-edit").and_then(|(_, v)| match subst(v, env) {
-                Val::Str(s) | Val::Ident(s) => Some(s),
+            let action = n.props.iter().find(|(k, _)| k == "on-edit").and_then(|(_, v)| match subst(v, env).as_ref() {
+                Val::Str(s) | Val::Ident(s) => Some(s.clone()),
                 _ => None,
             });
             ui.set_edit_action(id, action.as_deref());
         }
         for c in &n.children {
-            self.inst(ui, id, c, env, prefix)?;
+            self.inst(ui, id, c, ctx)?;
         }
         Ok(id)
     }
 
     #[cfg_attr(any(debug_assertions, test), track_caller)]
-    fn prop(&mut self, ui: &mut Ui, id: Id, k: &str, v: &Val, line: usize) -> Result<(), Error> {
+    fn prop(&mut self, ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val, line: usize) -> Result<(), Error> {
         if units::PROPS.contains(&k) {
             self.unit_prop(id, k, v);
             return Ok(());
@@ -1231,7 +1240,7 @@ impl Doc {
         if let Val::Bind(name) = v {
             self.rec.binds.entry(name.clone()).or_default().push((id, k.to_string()));
             if let Some(cur) = self.values.get(name).cloned() {
-                apply(ui, &self.sheet, id, k, &cur);
+                apply(ui, sheet, id, k, &cur);
             }
             return Ok(());
         }
@@ -1243,7 +1252,7 @@ impl Doc {
             return Ok(());
         }
         if let Val::Key(key) = v {
-            if !apply(ui, &self.sheet, id, k, v) {
+            if !apply(ui, sheet, id, k, v) {
                 return Err(Error::parse(line, format!("bad property {k}: @{key}")));
             }
             self.rec.keyed.push((id, k.to_string(), key.clone()));
@@ -1251,21 +1260,20 @@ impl Doc {
         }
         // A token whose parts are expressions (a type ramp at the scaling law:
         // `token body = 14 * s_t, 20 * s_t, 400;`) is those expressions where it is used.
-        let expanded = match v {
-            Val::Ident(t) => token(&self.sheet, t).filter(|x| has_expr(x)).cloned(),
-            _ => None,
+        let v = match v {
+            Val::Ident(t) => token(sheet, t).filter(|x| has_expr(x)).unwrap_or(v),
+            _ => v,
         };
-        let v = expanded.as_ref().unwrap_or(v);
         if has_expr(v) {
             let site = property_site(id, k);
             let now = self.eval_val(v, site);
             self.rec.push_prop(DynProp::new(id, k, v.clone(), Some(now.clone())));
-            if !apply(ui, &self.sheet, id, k, &now) {
+            if !apply(ui, sheet, id, k, &now) {
                 return Err(Error::parse(line, format!("bad property {k}: {now:?}")));
             }
             return Ok(());
         }
-        if !apply(ui, &self.sheet, id, k, v) {
+        if !apply(ui, sheet, id, k, v) {
             return Err(Error::parse(line, format!("bad property {k}: {v:?}")));
         }
         Ok(())

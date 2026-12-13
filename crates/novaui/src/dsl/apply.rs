@@ -4,11 +4,27 @@
 use super::*;
 
 /// A value as a component instance has it: each `$param` it reads replaced by its argument.
-pub(super) fn subst(v: &Val, env: &HashMap<String, Val>) -> Val {
-    if env.is_empty() {
-        return v.clone();
+fn reads_env(v: &Val, env: &HashMap<String, Val>) -> bool {
+    fn ex(e: &Ex, env: &HashMap<String, Val>) -> bool {
+        match e {
+            Ex::Bind(n) => env.contains_key(n),
+            Ex::Lit(v) => reads_env(v, env),
+            e => e.children().any(|c| ex(c, env)),
+        }
     }
-    rebind(v, &|n| env.get(n).cloned())
+    match v {
+        Val::Bind(n) => env.contains_key(n),
+        Val::List(l) => l.iter().any(|x| reads_env(x, env)),
+        Val::Expr(Expr(e)) => ex(e, env),
+        _ => false,
+    }
+}
+
+pub(super) fn subst<'a>(v: &'a Val, env: &HashMap<String, Val>) -> std::borrow::Cow<'a, Val> {
+    if env.is_empty() || !reads_env(v, env) {
+        return std::borrow::Cow::Borrowed(v);
+    }
+    std::borrow::Cow::Owned(rebind(v, &|n| env.get(n).cloned()))
 }
 
 /// A text field's own properties: set up with the field (`inst_at`), not applied one by one.

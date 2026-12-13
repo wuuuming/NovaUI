@@ -199,8 +199,11 @@ impl Doc {
                 match &rec.kind {
                     RecKind::Build => {
                         self.eval_decls(None);
-                        for n in self.sheet.roots.clone() {
-                            self.inst(ui, b, &n, &HashMap::default(), None)?;
+                        let sheet = std::rc::Rc::clone(&self.sheet);
+                        let empty = HashMap::default();
+                        let ctx = Inst { sheet: &sheet, env: &empty, prefix: None };
+                        for n in &sheet.roots {
+                            self.inst(ui, b, n, &ctx)?;
                         }
                     }
                     RecKind::Instance { name, args, prefix } => {
@@ -240,7 +243,7 @@ impl Doc {
         // the new ones' kept for the elements that end up live.
         let old_boxes = self.build_aside(ui, aside, &recs);
         let _ = self.take_records();
-        let old_sheet = std::mem::replace(&mut self.sheet, new);
+        let old_sheet = std::mem::replace(&mut self.sheet, std::rc::Rc::new(new));
         let new_boxes = old_boxes.and_then(|o| self.build_aside(ui, aside, &recs).map(|n| (o, n)));
         let (old_boxes, new_boxes) = match new_boxes {
             Ok(b) => b,
