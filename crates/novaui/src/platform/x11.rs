@@ -311,6 +311,20 @@ fn mods(state: c_uint) -> Mods {
     Mods { shift: state & xlib::ShiftMask != 0, ctrl: state & xlib::ControlMask != 0, alt: state & xlib::Mod1Mask != 0 }
 }
 
+/// Non-fatal X11 protocol error handler: logs errors (such as a transient `BadWindow` from an
+/// input-method server or a clipboard requestor that closed before a reply landed) instead of
+/// letting Xlib's default handler terminate the process.
+unsafe extern "C" fn x_error(_dpy: *mut xlib::Display, ev: *mut xlib::XErrorEvent) -> c_int {
+    if !ev.is_null() {
+        let e = &*ev;
+        eprintln!(
+            "novaui: x11 error code={} request={}.{} resource={:#x} serial={}",
+            e.error_code, e.request_code, e.minor_code, e.resourceid, e.serial
+        );
+    }
+    0
+}
+
 impl X {
     unsafe fn atom(xl: &xlib::Xlib, dpy: *mut xlib::Display, name: &str) -> c_ulong {
         let c = CString::new(name).expect("atom names are literals without NUL");
@@ -322,7 +336,15 @@ impl X {
     unsafe fn open(opts: &Options, overlay: Option<&OverlayOptions>) -> Result<(X, Option<Place>), String> {
         libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         let xl = xlib::Xlib::open().map_err(|e| format!("libX11: {e}"))?;
-        (xl.XInitThreads)();
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // SAFETY: called once per process before any X display is opened; `x_error` lives for
+            // the duration of the process and never exits on recoverable protocol errors.
+            unsafe {
+                (xl.XInitThreads)();
+                (xl.XSetErrorHandler)(Some(x_error));
+            }
+        });
         (xl.XSetLocaleModifiers)(c"".as_ptr());
         let dpy = (xl.XOpenDisplay)(std::ptr::null());
         if dpy.is_null() {
