@@ -13,11 +13,11 @@ What the framework promises is in [`novaui-spec.md`](novaui-spec.md) (elements, 
 app (implements App)            init · event(ui, Event) · after_layout · nc_hit
  └─ platform::run               host: win32.rs | wayland.rs | x11.rs (+ linux.rs shared)
      │  OS events → Input ──▶ Ui::input (input.rs, text_field.rs) ──▶ Event queue
-     │  each turn: runner::begin → (host events) → runner::deliver → requests → runner::draw
+     │  each turn: runner::turn (wait_frame → host events → runner::deliver → requests → runner::draw)
      ├─ Ui (app.rs)             the app's handle: tree, window, events, focus, popups, sched, strings
-     │   ├─ sched.rs            timers, tickers, model subscriptions, worker tasks, wakers, phases
+     │   ├─ sched.rs            timers, tickers, clocks, model subscriptions, worker tasks, wakers, phases
      │   ├─ dsl.rs (+dsl/)      .nui sheets → Doc: elements, bindings, expressions, fragments
-     │   └─ widgets/            Flyout, VirtualList, Scrollbar, TextEdit, switch, qr
+     │   └─ widgets/            Flyout, VirtualList, Scroller, Scrollbar, TextEdit, switch, qr
      └─ Tree (element.rs, element/) elements, Taffy layout, positions, layers, groups, paint lists,
          │                      damage, tweens, exits, image lifetimes, hit testing
          ├─ text.rs (+text/)    fonts, fallback, line layout, glyph atlas (also icons and paths)
@@ -47,7 +47,7 @@ with its own workers; the per-window state of the hosts is per thread.
 ## 2. Flows
 
 **A turn** (`runner::turn`, `runtime.md` §4). The host blocks until input, a wake, or
-`Pacer::timeout` (next timer, tick or waiting tick (`Clock::frame_at`), blink, exit end, trim, refresh after an undrawn
+`Pacer::timeout` (next timer, tick or waiting tick (`Clock::frame_at`), blink, touch deadline, exit end, trim, modal hold, refresh after an undrawn
 animation), to the microsecond: win32 on a high-resolution waitable timer (`LoopSleep`), X11
 and Wayland in `ppoll`. Then `runner::turn` runs, calling the host's `runner::Host` parts in its one order:
 
@@ -55,7 +55,7 @@ and Wayland in `ppoll`. Then `runner::turn` runs, calling the host's `runner::Ho
    minimised); `ui.now`; `Tree::take_made_images`.
 2. `Host::events` → `Ui::input` → state, hover, focus, gestures → `Event`s queued on `Ui`.
 3. `runner::deliver` in `Phase::Dispatch`: deadlines (`Tree::serve_deadlines`), caret blink,
-   queued events → `App::event`; then task results (budget: half a refresh), wakers, due timers,
+   coalesced touch step (`Ui::serve_touch`), queued events → `App::event`; then task results (budget: half a refresh), wakers, due timers,
    tickers as `Event::Message`; then `flush`: model subscribers, up to 8 rounds; then, if
    anything was delivered, `app::settle`: layout (`Tree::resolve_layout`, `Phase::Layout`) and
    `App::after_layout` (`Phase::Measure`, one relayout allowed).
@@ -223,25 +223,25 @@ what a mechanism lives as long as; thread is where it runs.
 
 | Feature | Where | Tests (here: unit tests; the rest maintained separately) |
 |---|---|---|
-| Incremental paint equals a full redraw | `element.rs` `paint`, `frame` | `damage_render/incremental.rs` (`incremental_equals_reference`, `vulkan_matches_reference`, `d3d11_matches_reference`) |
-| Layers move without re-raster | `element.rs` layers | `damage_render/layer_motion.rs`, `layer_storage.rs`, `hidden_layer_idle.rs` |
-| Clips, corners, frame stroke, expose | `element.rs`, `primitive.rs` | `damage_render/clip_reuse.rs`, `corners.rs`, `frame_stroke.rs`, `expose_present.rs` |
-| Materials (acrylic) | `element.rs` record, backends' backdrop | `damage_render/materials.rs` |
+| Incremental paint equals a full redraw | `element/frame.rs` `paint`, `frame` | `damage_render/incremental.rs` (`incremental_equals_reference`, `vulkan_matches_reference`, `d3d11_matches_reference`) |
+| Layers move without re-raster | `element/frame.rs` layers | `damage_render/layer_motion.rs`, `layer_storage.rs`, `hidden_layer_idle.rs` |
+| Clips, corners, frame stroke, expose | `element/frame.rs`, `render/primitive.rs` | `damage_render/clip_reuse.rs`, `corners.rs`, `frame_stroke.rs`, `expose_present.rs` |
+| Materials (acrylic) | `element/frame.rs` record, backends' backdrop | `damage_render/materials.rs` |
 | Performance budgets | whole frame | `damage_render/perf_core.rs` |
 | Hover, press, drag, capture | `input.rs` | `input/hover_occlusion.rs`, `press_events.rs`, `pointer_release.rs` |
-| Touch, scrolling | `touch.rs`, `anim.rs`, `widgets/scroll.rs` | `input/touch.rs` |
+| Touch, scrolling | `touch.rs`, `anim.rs`, `widgets/scroll.rs` | `input/touch.rs`, `input/touch_win32.rs` |
 | Keyboard focus | `focus.rs`, `semantics.rs` | `input/keyboard_focus.rs` |
 | Accessibility tree | `access.rs` | unit tests in `access.rs` |
 | Switch, virtual list, scrollbar | `widgets/` | `input/switch_motion.rs`, `virtual_list.rs`; `scroll.rs` unit test |
 | Text field | `widgets/text_field.rs` | unit tests in `text_field.rs`; `input/pointer_release.rs` (focus) |
-| Text measure and layout | `text.rs` | `layout_text/text_measure.rs`; `text.rs` unit tests (atlas) |
+| Text measure and layout | `text/layout.rs` | `layout_text/text_measure.rs`; `text.rs` unit tests (atlas) |
 | Shaping, bidi, scripts | `text.rs`, `text/shape.rs` | `text.rs` unit tests `scripts` (Arabic, Hebrew, Devanagari, Thai lines drawn from the atlas; carets) |
-| Units (karaoke) | `style.rs`, `dsl/units.rs`, `element.rs` record | `layout_text/units.rs` |
-| Fragments | `dsl.rs` `parse_fragment`, `adopt` | `layout_text/fragments.rs` |
+| Units (karaoke) | `style.rs`, `dsl/units.rs`, `element/frame.rs` record | `layout_text/units.rs` |
+| Fragments | `dsl/parse.rs` `parse_fragment`, `dsl.rs` `adopt` | `layout_text/fragments.rs` |
 | Layout barrier, window layout | `element.rs`, `dsl.rs` `set_window` | `layout_text/layout_barrier.rs`, `window_layout.rs` |
-| Fonts | `text.rs`, `font_scan.rs` | `resources/fonts.rs` |
+| Fonts | `text/fonts.rs`, `font_scan.rs` | `resources/fonts.rs`, `resources/discovery.rs` |
 | Strings | `i18n.rs` | `resources/strings.rs` |
-| Images: sharing, lifetime, decode | `image/`, `element.rs` | `internal_tests/image_sharing.rs`, `internal_tests/weak_cache.rs`, `internal_tests/resample_triangle.rs` |
+| Images: sharing, lifetime, decode | `image/`, `element.rs`, `element/frame.rs` | `internal_tests/image_sharing.rs`, `internal_tests/weak_cache.rs`, `internal_tests/resample_triangle.rs` |
 | Serial queue | `sched.rs` `Queue` | `resources/serial_queue.rs` |
 | Timers, tickers, models, tasks, pacing | `sched.rs`, `model.rs`, `runner.rs` | unit tests in those files |
 | Paths | `vector.rs` | unit tests in `vector.rs`; `fragments.rs` (`a_path_draws_its_outline_in_its_colour`) |

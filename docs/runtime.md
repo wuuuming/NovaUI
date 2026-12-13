@@ -165,24 +165,25 @@ Each host keeps its own message pump and re-entry guard (win32's `step_now`) and
 ```
 turn (the swap chain waited for, unless the turn is live; then turn_time sampled once)
  1. collect     OS messages → input queue; finished tasks; cross-thread wakes; due timers
- 2. dispatch    input events in arrival order (hit-tested against the last frame)
-                → task results → due timers                         ── App::event(msg)
+ 2. dispatch    tree deadlines (`serve_deadlines`, caret blink, `serve_touch`)
+                → input events in arrival order (hit-tested against the last frame)
+                → task results (budget: half a refresh) → wakers → due timers → running tickers
+                                                                          ── App::event(msg)
  3. flush       notifications queued by 2 (and by 3 itself) delivered FIFO,
-                each subscriber at most once per round, until the queue is empty   ── App::event(msg)
- 4. layout      only if needs_layout
- 5. measure     after-layout handlers for views that asked to measure (§5)
-                may invalidate layout once more; a second change in the same turn is a debug panic
- 6. frame       only if (needs_paint or a ticker runs) and the display is ready:
+                each subscriber at most once per round, up to 8 rounds    ── App::event(msg)
+ 4. layout      only if layout or positions changed (`resolve_layout`)
+ 5. measure     after-layout handlers (`App::after_layout`) when 2/3 delivered anything;
+                may invalidate layout once more; a second change in the same turn is a contract panic
+ 6. frame       only if the tree has work (`has_work`) and the display is ready:
                   frame_time = turn_time
-                  6a running tickers delivered ── App::event(msg), at frame_time
-                  6b tick: all tweens (Tree and Doc) to frame_time
-                  6c layout if 6a/6b invalidated it
-                  6d paint the invalidated elements; record damage
-                  6e present (only if damage is non-empty)
+                  6a tick: all tweens (`Tree`) to frame_time
+                  6b layout if 6a invalidated it
+                  6c paint the invalidated elements; record damage
+                  6d present (only if damage is non-empty)
  6f accessibility  a client that has the tree is sent the nodes this turn changed (novaui-spec,
                   "Accessibility"); its requests were taken in with 1's input
- 7. sleep       until: OS message | waker | earliest live timer | next refresh deadline
-                (that last one only while a ticker runs or paint is pending)
+ 7. sleep       until: OS message | waker | earliest live timer/deadline | next refresh deadline
+                (that last one only while a ticker runs or paint is pending and the window is visible)
 ```
 
 **Why the wait comes first.** The turn waits until the swap chain can take a frame before it
@@ -225,11 +226,10 @@ deadline does.
 
 | Phase | May read | May write | Must not |
 |---|---|---|---|
-| 2 dispatch, 3 flush | models, last frame's geometry | models (→ notify), element properties (→ invalidate), handles | read layout of the current turn; block (no file or network I/O on the UI thread: use a task) |
+| 2 dispatch, 3 flush | models, last frame's geometry | models (→ notify), element properties (→ invalidate), handles (including running tickers) | read layout of the current turn; block (no file or network I/O on the UI thread: use a task) |
 | 4 layout | element properties | geometry (novaui only) | call app code |
 | 5 measure | this turn's geometry | element properties of the asking view; its own state | notify models (that would restart 3). Changing layout twice is a panic. |
-| 6a tickers | `frame_time`, geometry | animated properties of the owner's elements | change structure (add or remove elements); notify models |
-| 6b–6e tick, layout, paint, present | — | novaui only | call app code |
+| 6a–6d tick, layout, paint, present | — | novaui only | call app code |
 
 **Enforcement:** the UI thread knows its current phase (`sched::Phase`: idle, dispatch, layout,
 measure, frame); Chromium's `DocumentLifecycle` does the same (§10). The rules are contracts
@@ -295,27 +295,32 @@ now waits only from now). The target is 0.
   timers and `frame_time` for tweens (Tree and Doc), ticker handlers and scrolling. The tree's
   own deadlines are on the same clock, served at the start of the turn like timers:
   - an exit's end (`leaving`);
-  - a settled resize's backend trim (`trim_at`).
+  - a settled resize's backend trim (`trim_at`);
+  - unused image texture release (`image_free`);
+  - touch press-delay / hold deadlines (`serve_touch`).
 - **No wall-clock reads in app code to drive anything visible.** The playback position is a
   model, updated by its owner.
 - **Coalescing:** `Timer::within(lo, hi)` arms a timer for a window rather than an instant
   (`principles.md` R1); the host merges all live windows into one OS wait.
 - **Cadences are owned timers,** for example the 10 Hz backdrop and the 1 Hz clock. They stop
   when their owner drops them, and the host shows them in the `NOVAUI_TRACE` log.
-- **Minimised or occluded windows:** tickers are held, not served. Timers still fire. A
-  muted animation keeps its time, like Flutter's `TickerMode` (§10).
+- **Minimised or occluded windows:** `Pacer` does not wake for tickers or `Clock::frame_at`
+  while the window cannot draw (timers still wake the loop). A muted animation keeps its time,
+  like Flutter's `TickerMode` (§10).
 
 ---
 
 ## 7. Frame cost follows change
 
 - **Per-phase invalidation lists:**
-  - The tree keeps `needs_layout` roots and `needs_paint` elements as lists, so a frame walks
-    only those.
-  - Ancestors carry a "has invalid descendant" bit, so walks skip clean subtrees, like Masonry's
-    pass flags (§10).
-- **Hit testing** uses the hit list recorded during the last paint (gpui's hitboxes, §10), in
-  reverse paint order. It is not a scan of all elements after each frame.
+  - The tree keeps touched layout nodes (`touched`), position-only dirty nodes (`pos_dirty`), and
+    display-list invalidation queues (`changed` with `PAINT`/`MOVE` bits), so a frame walks only
+    what changed.
+  - During layout, ancestors of dirty nodes are stamped with a generation (`on_path`) so
+    positioning skips clean subtrees.
+- **Hit testing** walks the live element tree order (`Tree::order`, rebuilt only on structure
+  changes) in reverse paint order, applying group/scroll offsets and checking element hit bounds
+  and clips without rebuilding a list after each frame.
 - **Draw lists are rebuilt when the structure changes** (an element added, removed or
   reordered): a walk of the tree. A long list therefore reuses its rows (`VirtualList`) rather
   than adding and removing them as it scrolls.
@@ -345,8 +350,9 @@ now waits only from now). The target is 0.
   it again. Checked when an element drawing images is recorded or removed, and on the first turn
   after that deadline; never by a frame-by-frame scan, and never by a wake of its own (an idle
   window keeps what it holds until something else wakes it, R1).
-- **No allocation on per-frame paths:** tick, paint, hit list, `lyric_layout`. Reuse buffers kept
-  on the owner. Debug builds count allocations per frame (§9).
+- **No allocation on per-frame paths:** tick, paint, hit testing, `lyric_layout`. Reuse buffers
+  kept on the owner. Binaries can install `novaui::trace::CountingAlloc` as `#[global_allocator]`
+  to count allocations per frame (§9).
 - **Big shared data is shared, not copied.** A list snapshot for a save holds the same songs
   (`Arc`), so a save never deep-copies 20 000 songs on the UI thread.
 - **Background work goes through `ui.spawn`, `ui.spawn_waiting` or a `ui.queue`.** Threads that outlive their owner are not allowed;
@@ -354,10 +360,11 @@ now waits only from now). The target is 0.
 - **Threads block until told.** No timeouts used as polling: the engine, the decoder and the
   store writer all wait on their channels. Cross-thread news arrives through a `Waker` with a
   message.
-- **Deliveries have a per-turn budget.** Task results and notifications beyond a time budget (half
-  a refresh) wait for the next turn, so a burst (the 20 000-row tag fill) can't make one 88 ms
-  turn. Deferred deliveries keep the next turn runnable at once (they are pending work, not a
-  timer), so a budget never stalls them.
+- **Task deliveries have a per-turn budget.** Finished task results (`take_done`) beyond a time
+  budget (half a refresh, always at least one result) wait for the next turn, so a burst cannot
+  stall the UI thread. Model notification flushes are bounded to 8 rounds per turn. Deferred
+  deliveries keep the next turn runnable at once (they are pending work, not a timer), so a
+  budget never stalls them.
 - **Tasks have a priority and the queue has a capacity.** What is on screen (visible rows, the
   current cover) goes before what is not; work for rows that scrolled away is dropped with its
   `Task`. A burst of background work is bounded by the queue, not by how fast the UI asks.

@@ -92,15 +92,15 @@ Pacing: a flip-model swap chain with `SetMaximumFrameLatency(1)`, where the host
   nothing again. A place can be carried (a drag to reorder): its row stays live wherever it is,
   and the rows between it and where it would land give way, easing over 0.25 s on WinUI's
   fast-out curve (`GIVE_WAY`).
-- A custom element supplies a `paint(&mut Recorder, size)` callback. An image drawn through an app's own program is an image effect (§4).
+- An image drawn through an app's own shader program is an image effect (§4); a `.nui` `Custom` element is a plain box hosting one.
 
 ## 4 Primitives
 
 The primitives are a closed set:
 
-- `Quad` (rounded rect, border), `Shadow` (erf box shadow, now with a corner radius), `Glyph` (A8 atlas), `GlyphXf` (an A8 glyph through an affine map, bilinear, with a karaoke edge), `Layer` (with fade).
-- `Image { rect, image, uv, radius, opacity }`: RGBA8 premultiplied texture, bilinear filtering, rounded clip.
-- `Effect { rect, image, effect, params, opacity }`: an image drawn through a program the app registers (`image::effect::register`): a WGSL function added to the shader and compiled when the app is built (`novaui_shaders::build_effect` in its `build.rs`, `effect_shaders!`), and the same function in Rust for the software renderer. The element draws it with `Content::Effect`; animating it is changing `params`. An app's animated colour field is one: the GPU does the work, the CPU records one primitive.
+- `Quad` (rounded rect, border), `Shadow` (erf box shadow, with corner radius and optional cutout `cut`), `Glyph` (A8 atlas), `GlyphXf` (an A8 glyph through an affine map, bilinear, with a karaoke edge), `Layer` (with fade).
+- `Image { rect, image, uv, radius, opacity, hdr }`: RGBA8 premultiplied texture (or half-float HDR rendition when `hdr` is true on an HDR output), bilinear filtering, rounded clip.
+- `Effect { rect, image, effect, params, opacity }`: an image drawn through a program the app registers (`image::effect::register`): a WGSL function added to the shader and compiled when the app is built (`novaui_shaders::build_effect` in its `build.rs`, `effect_shaders!`), and the same function in Rust for the software renderer. The element draws it with `Content::Effect` (one effect, or a pair crossfading); animating it is changing `params`. An app's animated colour field is one: the GPU does the work, the CPU records one primitive.
 - `Content::ImageCrossfade { from, to, mix }`: two `Image` primitives crossfading.
 - `Backdrop { rect, radius, levels, extent, tint, lum, opacity }`: the acrylic material (`material: acrylic`). It reads what is already drawn under it and around it (`extent` px), runs a dual-Kawase blur on it (Bjorge, SIGGRAPH 2015: `levels` 5-tap downsamples and as many 8-tap upsamples, all at 8 bits), pulls the luminance toward `lum`, lays `tint` over that, then adds 2 % integer-hash noise, all in gamma space as Windows composes it. The values are WinUI's dark AcrylicInAppFillColorDefault: tint #2C2C2C at 0.15, luminosity at 0.96, blur 30. The element's shadow is drawn after the material and cut out under the plate, so the glass never samples its own shadow. Before the canvas pass, the tree widens every damage rect that touches a material's reach until it holds the whole reach. That way the material always blurs pixels from this frame, drawn earlier in the same draw call. `material: acrylic-flat` is the same colour and opacity with no blur and no noise (`levels` 0, `extent` 0): the pixels under the plate pulled to the luminosity and tinted, for a plate at rest over a backdrop that is already soft, where grain over a large fill would only irritate. A material reads the target it is drawn into: inside a promoted layer (`layer: true` on an ancestor) that is the layer's own surface, empty under it, so the plate comes out solid. Put the material on the layer itself, as a flyout does, or keep the ancestors unpromoted.
 
@@ -172,22 +172,22 @@ Every primitive has the same expression in WGSL (GPU) and in `render::software` 
 A small declarative language for structure, layout and style. Logic stays in Rust. Example:
 
 ```
-style title { font-size: 28; line: 36; weight: 700; color: text-primary; }
+style title { font-size: 28; line: 36; weight: 700; fg: text-primary; }
 
 Column #face { align: center; gap: 16;
-  Image #cover { width: 520; height: 520; radius: overlay; shadow: dialog; image: $cover; }
-  Text #title { style: title; text: $title; lines: 2; align: center; }
+  Image #cover { width: 520; height: 520; radius: overlay; shadow: dialog; }
+  Text #title .title { text: $title; lines: 2; text-align: center; }
   Button #play { icon: PlayFilled; size: 40; on-click: play; }
 }
 ```
 
-- `$name` is a binding. The app sets it with `ui.set("title", "…")`, and the framework updates only the elements that read it (through the same change flags).
+- `$name` is a binding. The app sets it with `doc.set(ui, "title", "…")`, and the framework updates only the elements that read it (through the same change flags).
 - Layout that depends on the window is written in the sheet as expressions: `let`, `latch` (hysteresis: `enter` / `keep`), `tween(value, across, duration)` (eases a value across a flip of `across`; flipped back while it runs, it retraces its curve from where it stands in the time it already went), `window.w/h`, the math functions (`min max clamp pow exp lerp smoothstep smoothstep5 …`) and the operators `?:`, `|| &&`, comparisons, `+ - * /`. Any property can take an expression. On each `Doc::update` the declarations are evaluated in source order, but only when the window size or a binding changed, or while a tween is running; an expression property is re-applied only when its value changes. An app's whole size law (scales, latched breakpoints, blocks placed against each other) can live in its sheet; the app supplies only state (`$panel-open`, `$title-rows` …) and reads `doc.num("panel_x")` where Rust code needs a placed value.
 - `@key` is a string by key (`text: @settings.title`, or `Text @settings.title`): resolved
   through `Ui::t` when applied, and wherever a value goes (a literal, a component argument, a
-  binding's value `Val::Key`, an expression's result). When `ui.strings` changes (a table added,
-  `set_locale`), the next `Doc::update` presents every keyed text again; nothing restarts. An
-  `Edit`'s `hint: @key` is looked up once, when the field is made. `select-on-focus: true` makes
+  binding's value `Val::Key`, an expression's result). When `ui.strings()` changes (a table added,
+  `set_locale`), the next `Doc::update` presents every keyed text again, including an `Edit`'s
+  `hint: @key`; nothing restarts. `select-on-focus: true` makes
   focus (a press too) select the field's whole text, so typing replaces it (WinUI's editable
   ComboBox). An `Edit`'s `font-size`, `line` and `weight` are its text's (default 14 / 20), and an
   expression for them follows the window as any other property does. `on-edit: name` names the
@@ -349,8 +349,8 @@ does to an element is what the sheet says of the element:
 | … `touch-drag: x` | drags it along x; inside a scroller a move along y scrolls instead (a slider on a page) |
 | … `touch-drag: none` | does not drag it: moved, it scrolls what holds the element; lifted in place, it presses and releases it (`Press`, `DragEnd`, as a mouse's click on it); held still, `RightClick` (a row a mouse sweeps) |
 
-A finger held still for half a second on anything it does not drag at once is a secondary press
-(`RightClick`). It moves 8 dips before its press becomes a scroll or a drag. Inside a scroller a
+A finger held still for half a second on anything that is not dragged by touch (elements with no
+`drag-events`, or `touch-drag: none`) is a secondary press (`RightClick`). It moves 8 dips before its press becomes a scroll or a drag. Inside a scroller a
 press shows after 80 ms, so a swipe does not flash the row it starts on. There is no hover. A
 host sends every move a digitizer reports (`Input::TouchMove`, each with the time it happened);
 `Ui` keeps them for the fling's speed and follows the last once a turn.
@@ -459,7 +459,7 @@ issues the same draws on either API. `render::software` is the reference every G
 |---|---|---|---|
 | `d3d11` | Windows | flip-model swap chain shown through DirectComposition, else on the window (§7.1); `Present1` dirty rects, frame-latency object | default on Windows |
 | `vk` | Linux | FIFO swap chain, per-image damage history, BGRA via 1:1 blit | default on Linux. Not built for Windows: a Windows program carries one GPU renderer (D3D11) and its shaders only (HLSL there, SPIR-V elsewhere: `effect_shaders!`) |
-| `sw` | all | GDI (Win32) / `XPutImage` (X11) | fallback, reference |
+| `sw` | all | GDI (Win32) / `wl_shm` (Wayland) / `XPutImage` (X11) | fallback, reference |
 
 The Vulkan backend keeps every image in `GENERAL` layout with a full memory barrier after each
 pass, records one command buffer per frame and keeps at most one frame in flight; per-frame rings
@@ -497,9 +497,8 @@ an HDR window wrongly; Windows.Graphics.Capture in `R16G16B16A16Float` shows it 
 
 The X11 host (`platform/x11.rs`, Xlib loaded at run time) draws no WM decorations; the edges hand
 the press to the window manager with `_NET_WM_MOVERESIZE`. Keys are mapped to the key codes
-of `input::key` (Windows' virtual-key numbers, named). Committed IME text arrives through XIM; inline
-preedit is not implemented on X11. Fonts: the chain of §5, by family name. Verification: `cargo test -p novaui` (includes `vulkan_matches_reference`) and the
-`gallery` example's end-to-end mode, see [NovaPlayer's verification.md](https://github.com/wuuuming/NovaPlayer/blob/main/docs/verification.md).
+of `input::key` (Windows' virtual-key numbers, named). Input methods arrive through XIM (`platform/xim.rs`: over-the-spot at the caret, else on-the-spot callbacks, else committed text only). Fonts: the chain of §5, by family name. Integration tests and screenshot baselines are maintained separately; the
+`gallery` example also has an end-to-end mode, see [NovaPlayer's verification.md](https://github.com/wuuuming/NovaPlayer/blob/main/docs/verification.md).
 
 ## 6c The caption (title bar) per platform
 
@@ -532,7 +531,7 @@ shadow:
 | KDE Plasma Wayland | KWin, `org_kde_kwin_shadow` (the same tiles) | same | the native Wayland host (§7) binds it; under XWayland (`NOVAUI_X11=1`) KWin honours the X11 property |
 
 `Tree::set_frame_stroke(Some(color))` draws a 1-px line on the outermost pixels over everything,
-damaging only the edges when it changes (`tests/frame_stroke.rs`).
+damaging only the edges when it changes.
 
 Verified on Windows 11 26200: DWM reports corner preference 2 and accepts the border colour. KDE
 X11: KWin's own capture (ScreenShot2) shows the shadow falling 0xD8→0xAC over a light background
@@ -582,11 +581,15 @@ When the user drags the border, Win32 runs its own modal loop inside `DefWindowP
 - `WM_SIZE` runs the whole turn synchronously (update, layout, paint, render, present) from a
   thread-local `Runner` shared by the main loop and the window procedure: border and content
   change size in the same step. A message arriving during a turn waits for the next one.
-- `WM_ENTERSIZEMOVE` starts a 10 ms timer, `WM_EXITSIZEMOVE` stops it, so playback, animations and
-  timers keep going inside the modal loop.
-- During a resize, frames skip the frame-latency wait and present with sync interval 0 (with 1,
-  DWM held `Present1` for 200–850 ms). Frames that are not the border's own are held to the
-  monitor's refresh and gated on the last present having retired (`Backend::frame_ready`).
+- `WM_ENTERSIZEMOVE` starts a dedicated vblank thread (`platform/win32_vblank.rs`) that waits on
+  `IDXGIOutput::WaitForVBlank` and posts a refresh message once per vblank (`WM_EXITSIZEMOVE`
+  stops it), so playback, animations and timers keep running at the display's refresh inside the
+  modal loop.
+- During a resize, the pre-events frame-latency wait is skipped and frames present with sync
+  interval 0 (with 1, DWM held `Present1` for 200–850 ms); before drawing a resize frame, if the
+  last present has not yet retired (`!Backend::frame_ready`), the host waits for it so border drags
+  do not queue frames ahead of the display. Frames that are not the border's own are held to the
+  monitor's refresh.
 - Present modes, the fastest the machine has. The mode is probed by trying, before the window
   exists, because the window's style depends on it. `NOVAUI_PRESENT` forces one.
   - `composition` (default): the window is made with `WS_EX_NOREDIRECTIONBITMAP`, and a
@@ -655,11 +658,13 @@ beside a main window shares what `run` prepared (`prepare_env`).
 
 | Variable | Effect |
 |---|---|
-| `NOVAUI_TRACE=<file>`, `NOVAUI_TRACE_TURNS=1` | runtime counters per second / per turn (`runtime.md` §9) |
+| `NOVAUI_TRACE=<file>`, `NOVAUI_TRACE_TURNS` | runtime counters per second / per turn when set (`runtime.md` §9) |
 | `NOVAUI_FONTS=<dir>` | where the bundled fonts are (default `fonts/` beside the executable) |
 | `NOVAUI_TEXT_LOG` | log glyph-atlas resets |
 | `NOVAUI_HDR=0` | Windows: draw for SDR on an HDR monitor too (§6b.1) |
 | `NOVAUI_X11=1` | force X11 in a Wayland session |
+| `NOVAUI_VULKAN_DEVICE=<idx\|name>` | Linux: pick Vulkan device by zero-based index or name substring (§7) |
+| `NOVAUI_ENV_READY` | Linux: internal guard preventing repeated `prepare_env` re-exec (§7) |
 | `NOVAUI_PRESENT=composition\|flip` | Windows, D3D11: force a present mode (§7.1; default: the fastest the machine has) |
 | `NOVAUI_AUDIT=1` / `0` | the debug contracts and the damage audit (`runtime.md` §5) in any build / off (default: on in debug builds) |
 | `NOVAUI_TOUCH_SIM=1` | debug builds: the mouse's left button is a finger (its presses and drags go through the touch gesture; no hover) |
