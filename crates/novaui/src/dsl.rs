@@ -177,11 +177,56 @@ use crate::error::Error;
 
 // ---- lexer ----------------------------------------------------------------------------------
 
+/// Precomputed indices from bindings, declaration slots, window fields and tweens to the
+/// `dyn_props` reading them; rebuilt lazily when `dyn_props` or the sheet's plan changes.
+struct PropIndex {
+    plan_epoch: u64,
+    binds: HashMap<String, Vec<u32>>,
+    decls: Vec<Vec<u32>>,
+    window: Vec<u32>,
+    tween: Vec<u32>,
+}
+
+impl PropIndex {
+    fn new(plan_epoch: u64, decl_count: usize) -> Self {
+        PropIndex {
+            plan_epoch,
+            binds: HashMap::default(),
+            decls: vec![Vec::new(); decl_count],
+            window: Vec::new(),
+            tween: Vec::new(),
+        }
+    }
+
+    fn insert_prop(&mut self, idx: u32, p: &DynProp) {
+        for b in &p.binds {
+            let v = self.binds.entry(b.clone()).or_default();
+            if v.last() != Some(&idx) {
+                v.push(idx);
+            }
+        }
+        for &slot in &p.decl_slots {
+            if let Some(v) = self.decls.get_mut(slot as usize) {
+                if v.last() != Some(&idx) {
+                    v.push(idx);
+                }
+            }
+        }
+        if p.window && self.window.last() != Some(&idx) {
+            self.window.push(idx);
+        }
+        if p.tween && self.tween.last() != Some(&idx) {
+            self.tween.push(idx);
+        }
+    }
+}
+
 /// A parsed document bound to a UI: named elements, bindings, and the sheet for later
 /// instantiation of components (lists).
 /// What a doc keeps about the elements it built, per element: their names, the bindings and
 /// expressions their properties read, their `@key` texts and their per-unit programs; and the
-/// index from a binding to the expressions reading it, dropped whenever those change.
+/// index from bindings, declarations, window fields and tweens to the expressions reading them,
+/// dropped whenever those change.
 #[derive(Default)]
 struct Records {
     ids: HashMap<String, Id>,
@@ -192,8 +237,8 @@ struct Records {
     keyed: Vec<(Id, String, String)>,
     /// Texts drawn per unit (`u-*`).
     unit_progs: Vec<units::UnitProg>,
-    /// Binding name to the `dyn_props` reading it; rebuilt when they change.
-    bind_index: Option<HashMap<String, Vec<u32>>>,
+    /// Reverse index to `dyn_props` (bindings, decl slots, window, tweens); rebuilt when changed.
+    bind_index: Option<PropIndex>,
 }
 
 impl Records {
@@ -213,31 +258,123 @@ impl Records {
         dead
     }
 
-    /// A property written as an expression is kept; an existing binding index is updated in place.
+    /// A property written as an expression is kept; an existing index is updated in place.
     fn push_prop(&mut self, p: DynProp) {
         if let Some(ix) = &mut self.bind_index {
-            let idx = self.dyn_props.len() as u32;
-            for b in &p.binds {
-                let v = ix.entry(b.clone()).or_default();
-                if v.last() != Some(&idx) {
-                    v.push(idx);
-                }
+            if ix.plan_epoch == p.compiled_epoch {
+                let idx = self.dyn_props.len() as u32;
+                ix.insert_prop(idx, &p);
+            } else {
+                self.bind_index = None;
             }
         }
         self.dyn_props.push(p);
     }
+}
 
-    /// The expressions, taken to be gone through (`put_props` gives them back).
-    fn take_props(&mut self) -> Vec<DynProp> {
-        self.bind_index = None;
-        std::mem::take(&mut self.dyn_props)
+enum CompiledDecl {
+    Let { name: String, site: u64, code: CompiledEx, is_final: bool },
+    Latch { name: String, site: u64, enter: CompiledEx, keep: CompiledEx, is_final: bool },
+}
+
+impl CompiledDecl {
+    fn name(&self) -> &str {
+        match self {
+            CompiledDecl::Let { name, .. } | CompiledDecl::Latch { name, .. } => name,
+        }
     }
 
-    /// `take_props`' expressions back, ahead of any kept meanwhile.
-    fn put_props(&mut self, mut props: Vec<DynProp>) {
-        props.append(&mut self.dyn_props);
-        self.dyn_props = props;
-        self.bind_index = None;
+    fn name_and_final(&self) -> (&str, bool) {
+        match self {
+            CompiledDecl::Let { name, is_final, .. } | CompiledDecl::Latch { name, is_final, .. } => (name, *is_final),
+        }
+    }
+}
+
+/// Precomputed dependency graph and compiled bytecode for a `Sheet`'s declarations.
+#[derive(Default)]
+struct DeclPlan {
+    /// Monotonic epoch incremented each time the plan is rebuilt for a new sheet.
+    epoch: u64,
+    /// Compiled declarations, 1-to-1 with `sheet.decls` in topological (source) order.
+    decls: Vec<CompiledDecl>,
+    /// Final slot index for each declared name.
+    final_slots: HashMap<String, u32>,
+    /// For each decl `i`, later decls `j > i` that directly read decl `i`.
+    decl_dependents: Vec<Vec<u32>>,
+    /// Decls that directly read any `window.*` field.
+    window_decls: Vec<u32>,
+    /// For each `$binding` read by any decl, the decls that directly read it.
+    bind_decls: HashMap<String, Vec<u32>>,
+    /// Decls that contain any `tween(...)` call.
+    tween_decls: Vec<u32>,
+    /// Decls with a self/forward reference to another decl name (evaluated on any update).
+    dynamic_decls: Vec<u32>,
+}
+
+impl DeclPlan {
+    fn build(sheet: &Sheet, epoch: u64) -> Self {
+        let n = sheet.decls.len();
+        let mut final_slots: HashMap<String, u32> = HashMap::default();
+        for (i, d) in sheet.decls.iter().enumerate() {
+            let name = match d {
+                Decl::Let(n, _) | Decl::Latch(n, _, _) => n,
+            };
+            final_slots.insert(name.clone(), i as u32);
+        }
+        let mut decls = Vec::with_capacity(n);
+        let mut decl_dependents = vec![Vec::new(); n];
+        let mut window_decls = Vec::new();
+        let mut bind_decls: HashMap<String, Vec<u32>> = HashMap::default();
+        let mut tween_decls = Vec::new();
+        let mut dynamic_decls = Vec::new();
+        let mut visible_slots: HashMap<String, u32> = HashMap::default();
+        for (i, d) in sheet.decls.iter().enumerate() {
+            let idx = i as u32;
+            let (name, compiled, deps) = match d {
+                Decl::Let(name, ex) => {
+                    let (code, deps) = CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), ex);
+                    let is_final = final_slots.get(name) == Some(&idx);
+                    (name, CompiledDecl::Let { name: name.clone(), site: site_of(name), code, is_final }, deps)
+                }
+                Decl::Latch(name, enter, keep) => {
+                    let (c_enter, mut deps) = CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), enter);
+                    let (c_keep, d_keep) = CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), keep);
+                    deps.merge(d_keep);
+                    deps.finish();
+                    let is_final = final_slots.get(name) == Some(&idx);
+                    (
+                        name,
+                        CompiledDecl::Latch {
+                            name: name.clone(),
+                            site: site_of(name),
+                            enter: c_enter,
+                            keep: c_keep,
+                            is_final,
+                        },
+                        deps,
+                    )
+                }
+            };
+            decls.push(compiled);
+            for src in deps.decl_slots {
+                decl_dependents[src as usize].push(idx);
+            }
+            if deps.window {
+                window_decls.push(idx);
+            }
+            for b in deps.binds {
+                bind_decls.entry(b).or_default().push(idx);
+            }
+            if deps.tween {
+                tween_decls.push(idx);
+            }
+            if deps.forward_ref {
+                dynamic_decls.push(idx);
+            }
+            visible_slots.insert(name.clone(), idx);
+        }
+        DeclPlan { epoch, decls, final_slots, decl_dependents, window_decls, bind_decls, tween_decls, dynamic_decls }
     }
 }
 
@@ -246,9 +383,29 @@ pub struct Doc {
     /// What it keeps about the elements it built.
     rec: Records,
     values: HashMap<String, Val>,
-    /// `update_binds`' list of properties to evaluate (kept, not allocated each turn).
+    /// Reusable list of `dyn_props` indices to evaluate in an update pass.
     hit: Vec<u32>,
+    /// Final declaration values kept in sync for `Doc::num`/`flag` and per-unit programs.
     lets: HashMap<String, Val>,
+    /// Precomputed declaration dependency graph and compiled bytecode for `sheet`.
+    plan: DeclPlan,
+    /// Weak pointer to the `Sheet` `plan` was built from (detects reloads without pointer ABA).
+    plan_sheet: std::rc::Weak<Sheet>,
+    /// Dense slot values matching `plan.decls` 1-to-1.
+    decl_vals: Vec<Val>,
+    /// Whether each slot in `decl_vals` has been evaluated under the current plan.
+    decl_set: Vec<bool>,
+    /// Reusable dirty flags for topological declaration propagation.
+    decl_dirty: Vec<bool>,
+    /// Reusable list of declaration slots whose value changed in the current update.
+    moved_decls: Vec<u32>,
+    /// Reusable register buffer for `CompiledEx::eval` (zero per-frame heap allocation).
+    eval_regs: Vec<Val>,
+    /// Reusable `HashSet` scratch buffers across updates.
+    scratch_binds: HashSet<String>,
+    moved_names: HashSet<String>,
+    /// Bounded pool of reusable `String` keys for zero-alloc hot `Doc::set` updates.
+    str_pool: Vec<String>,
     tweens: HashMap<(u64, u32), Tween>,
     tweening: bool,
     /// Bindings set since the last `update` (only the expressions reading them re-evaluate).
@@ -443,12 +600,14 @@ struct DynProp {
     id: Id,
     prop: String,
     expr: Val,
+    compiled: CompiledVal,
+    compiled_epoch: u64,
     last: Option<Val>,
-    /// Lets, latches and other names it reads (`window.*` included).
-    names: Vec<String>,
+    /// Declaration slots in `plan` this expression directly reads.
+    decl_slots: Vec<u32>,
     binds: Vec<String>,
     tween: bool,
-    /// It reads `window.*` itself (a let it reads that does is in `names`).
+    /// It reads `window.*` itself (a let it reads that does is in `decl_slots`).
     window: bool,
     /// `property_site(id, prop)`: its tweens' key.
     site: u64,
@@ -461,37 +620,6 @@ impl DynProp {
     fn move_to(&mut self, id: Id) {
         self.id = id;
         self.site = property_site(id, &self.prop);
-    }
-
-    fn new(id: Id, prop: &str, expr: Val, last: Option<Val>) -> Self {
-        let (mut names, mut binds, mut tween) = (Vec::new(), Vec::new(), false);
-        fn walk(e: &Ex, names: &mut Vec<String>, binds: &mut Vec<String>, tween: &mut bool) {
-            match e {
-                Ex::Lit(v) => walk_val(v, names, binds, tween),
-                Ex::Name(n) => names.push(n.clone()),
-                Ex::Bind(b) => binds.push(b.clone()),
-                Ex::Call(f, ..) => *tween |= f == "tween",
-                Ex::Not(_) | Ex::Neg(_) | Ex::Bin(..) | Ex::Tern(..) => {}
-            }
-            for c in e.children() {
-                walk(c, names, binds, tween);
-            }
-        }
-        fn walk_val(v: &Val, names: &mut Vec<String>, binds: &mut Vec<String>, tween: &mut bool) {
-            match v {
-                Val::Expr(Expr(e)) => walk(e, names, binds, tween),
-                Val::Bind(b) => binds.push(b.clone()),
-                Val::List(l) => l.iter().for_each(|x| walk_val(x, names, binds, tween)),
-                _ => {}
-            }
-        }
-        walk_val(&expr, &mut names, &mut binds, &mut tween);
-        names.sort();
-        names.dedup();
-        binds.sort();
-        binds.dedup();
-        let window = names.iter().any(|n| n.starts_with("window."));
-        DynProp { id, prop: prop.to_string(), expr, last, names, binds, tween, window, site: property_site(id, prop) }
     }
 }
 
@@ -570,6 +698,16 @@ impl Doc {
             values: HashMap::default(),
             hit: Vec::new(),
             lets: HashMap::default(),
+            plan: DeclPlan::default(),
+            plan_sheet: std::rc::Weak::new(),
+            decl_vals: Vec::new(),
+            decl_set: Vec::new(),
+            decl_dirty: Vec::new(),
+            moved_decls: Vec::new(),
+            eval_regs: Vec::new(),
+            scratch_binds: HashSet::default(),
+            moved_names: HashSet::default(),
+            str_pool: Vec::new(),
             tweens: HashMap::default(),
             tweening: false,
             changed_binds: Default::default(),
@@ -585,6 +723,35 @@ impl Doc {
             #[cfg(any(debug_assertions, test))]
             dev: Default::default(),
         }
+    }
+
+    /// Rebuilds the declaration plan whenever `self.sheet` was replaced (first use or reload).
+    fn ensure_plan(&mut self) {
+        if self.plan.epoch != 0 && std::ptr::eq(self.plan_sheet.as_ptr(), std::rc::Rc::as_ptr(&self.sheet)) {
+            return;
+        }
+        let next_epoch = self.plan.epoch.wrapping_add(1).max(1);
+        self.plan = DeclPlan::build(&self.sheet, next_epoch);
+        self.plan_sheet = std::rc::Rc::downgrade(&self.sheet);
+        let n = self.plan.decls.len();
+        self.decl_vals.clear();
+        self.decl_vals.reserve(n);
+        for d in &self.plan.decls {
+            let init = match self.lets.get(d.name()) {
+                Some(prev) => prev.clone(),
+                None => match d {
+                    CompiledDecl::Let { .. } => Val::Num(0.0),
+                    CompiledDecl::Latch { .. } => Val::Bool(false),
+                },
+            };
+            self.decl_vals.push(init);
+        }
+        self.decl_set.clear();
+        self.decl_set.resize(n, false);
+        self.decl_dirty.clear();
+        self.decl_dirty.resize(n, false);
+        self.lets.retain(|k, _| self.plan.final_slots.contains_key(k));
+        self.rec.bind_index = None;
     }
 
     /// Debug builds watch the file (`reload.rs`); a release build does nothing.
@@ -623,35 +790,47 @@ impl Doc {
         self.lets.get(name).is_some_and(truth)
     }
 
-    /// An evaluator over the doc's state: its sheet, lets, bindings, tweens, window and clock;
-    /// `site` keys its tweens.
-    fn evaluator(&mut self, site: u64) -> Eval<'_> {
-        Eval {
+    fn eval_decl(&mut self, i: usize) -> Val {
+        let mut ctx = EvalCtx {
             sheet: &self.sheet,
+            decl_vals: &self.decl_vals,
             lets: &self.lets,
             values: &self.values,
             tweens: &mut self.tweens,
             win: self.win,
             now: self.now,
-            site,
+            site: 0,
             tweening: false,
+        };
+        let v = match &self.plan.decls[i] {
+            CompiledDecl::Let { site, code, .. } => {
+                ctx.site = *site;
+                code.eval(&mut ctx, &mut self.eval_regs)
+            }
+            CompiledDecl::Latch { site, enter, keep, .. } => {
+                ctx.site = *site;
+                let on = truth(&ctx.decl_vals[i]);
+                let code = if on { keep } else { enter };
+                let raw = code.eval(&mut ctx, &mut self.eval_regs);
+                Val::Bool(truth(&raw))
+            }
+        };
+        self.tweening |= ctx.tweening;
+        v
+    }
+
+    fn sync_let(&mut self, i: usize, val: &Val) {
+        let (name, is_final) = self.plan.decls[i].name_and_final();
+        if !is_final {
+            return;
         }
-    }
-
-    fn eval_val(&mut self, v: &Val, site: u64) -> Val {
-        let mut ev = self.evaluator(site);
-        let out = ev.val(v);
-        let tweening = ev.tweening;
-        self.tweening |= tweening;
-        out
-    }
-
-    fn eval_ex(&mut self, e: &Ex, site: u64) -> Val {
-        let mut ev = self.evaluator(site);
-        let out = ev.eval(e);
-        let tweening = ev.tweening;
-        self.tweening |= tweening;
-        out
+        if let Some(slot) = self.lets.get_mut(name) {
+            if slot != val {
+                slot.clone_from(val);
+            }
+        } else {
+            self.lets.insert(name.to_string(), val.clone());
+        }
     }
 
     /// A property's new value is applied when it moved, and kept as the last applied.
@@ -662,26 +841,116 @@ impl Doc {
         }
     }
 
-    /// Evaluates the lets and latches in order; the names whose value moved go to `moved`.
+    /// Evaluates every let and latch in source order; the names whose value moved go to `moved`.
     fn eval_decls(&mut self, mut moved: Option<&mut HashSet<String>>) {
-        let sheet = std::rc::Rc::clone(&self.sheet);
-        for d in &sheet.decls {
-            let (n, v) = match d {
-                Decl::Let(n, e) => (n, self.eval_ex(e, site_of(n))),
-                Decl::Latch(n, enter, keep) => {
-                    let on = self.lets.get(n).is_some_and(truth);
-                    let e = if on { keep } else { enter };
-                    let v = self.eval_ex(e, site_of(n));
-                    (n, Val::Bool(truth(&v)))
-                }
-            };
-            if self.lets.get(n) != Some(&v) {
+        self.ensure_plan();
+        let n = self.plan.decls.len();
+        for i in 0..n {
+            let v = self.eval_decl(i);
+            let changed = !self.decl_set[i] || self.decl_vals[i] != v;
+            if changed {
+                self.decl_set[i] = true;
+                self.sync_let(i, &v);
+                self.decl_vals[i] = v;
                 if let Some(m) = moved.as_deref_mut() {
-                    m.insert(n.clone());
+                    let (name, is_final) = self.plan.decls[i].name_and_final();
+                    if is_final {
+                        m.insert(name.to_string());
+                    }
                 }
-                self.lets.insert(n.clone(), v);
             }
         }
+    }
+
+    /// Evaluates dirty declarations in topological order with value-change cutoff.
+    /// Records the slots whose value actually changed in `self.moved_decls`.
+    fn propagate_decls(&mut self, all: bool, window: bool, tweening: bool, changed_binds: &HashSet<String>) {
+        self.moved_decls.clear();
+        let n = self.plan.decls.len();
+        if n == 0 {
+            return;
+        }
+        let mut first_dirty = n;
+        if all {
+            self.decl_dirty.fill(true);
+            first_dirty = 0;
+        } else {
+            if window {
+                for &i in &self.plan.window_decls {
+                    let idx = i as usize;
+                    self.decl_dirty[idx] = true;
+                    first_dirty = first_dirty.min(idx);
+                }
+            }
+            if tweening {
+                for &i in &self.plan.tween_decls {
+                    let idx = i as usize;
+                    self.decl_dirty[idx] = true;
+                    first_dirty = first_dirty.min(idx);
+                }
+            }
+            for b in changed_binds {
+                if let Some(list) = self.plan.bind_decls.get(b) {
+                    for &i in list {
+                        let idx = i as usize;
+                        self.decl_dirty[idx] = true;
+                        first_dirty = first_dirty.min(idx);
+                    }
+                }
+            }
+            if !self.plan.dynamic_decls.is_empty() {
+                for &i in &self.plan.dynamic_decls {
+                    let idx = i as usize;
+                    self.decl_dirty[idx] = true;
+                    first_dirty = first_dirty.min(idx);
+                }
+            }
+        }
+        for i in first_dirty..n {
+            if !self.decl_dirty[i] {
+                continue;
+            }
+            self.decl_dirty[i] = false;
+            let new_val = self.eval_decl(i);
+            if self.decl_set[i] && self.decl_vals[i] == new_val {
+                continue;
+            }
+            self.decl_set[i] = true;
+            self.sync_let(i, &new_val);
+            self.decl_vals[i] = new_val;
+            self.moved_decls.push(i as u32);
+            for &dep in &self.plan.decl_dependents[i] {
+                self.decl_dirty[dep as usize] = true;
+            }
+        }
+    }
+
+    fn recompile_stale_props(&mut self) {
+        let epoch = self.plan.epoch;
+        for p in &mut self.rec.dyn_props {
+            if p.compiled_epoch != epoch {
+                let (compiled, deps) = CompiledVal::compile(&self.sheet, &self.plan.final_slots, &p.expr);
+                p.compiled = compiled;
+                p.compiled_epoch = epoch;
+                p.decl_slots = deps.decl_slots;
+                p.binds = deps.binds;
+                p.tween = deps.tween;
+                p.window = deps.window;
+            }
+        }
+    }
+
+    fn ensure_prop_index(&mut self) {
+        let epoch = self.plan.epoch;
+        if self.rec.bind_index.as_ref().is_some_and(|ix| ix.plan_epoch == epoch) {
+            return;
+        }
+        self.recompile_stale_props();
+        let mut ix = PropIndex::new(epoch, self.plan.decls.len());
+        for (i, p) in self.rec.dyn_props.iter().enumerate() {
+            ix.insert_prop(i as u32, p);
+        }
+        self.rec.bind_index = Some(ix);
     }
 
     /// Every expression and unit program is evaluated afresh at the next update, no tween
@@ -706,43 +975,6 @@ impl Doc {
             maximized: ui.window.maximized,
         };
         self.now = ui.now;
-    }
-
-    /// Re-evaluates the lets, latches and expression properties when the window or a binding
-    /// changed (or a tween is running). Returns true while a tween needs further frames.
-    ///
-    /// Only what reads a change is evaluated again: a property whose bindings, lets or latches
-    /// did not change keeps its value (a window change or a running tween re-evaluates what
-    /// depends on them). Lets and latches are few and are evaluated together.
-    #[cfg_attr(any(debug_assertions, test), track_caller)]
-    fn update_binds(&mut self, ui: &mut Ui, changed_binds: &HashSet<String>) {
-        let index = self.rec.bind_index.get_or_insert_with(|| {
-            let mut ix: HashMap<String, Vec<u32>> = HashMap::default();
-            for (i, p) in self.rec.dyn_props.iter().enumerate() {
-                for b in &p.binds {
-                    let v = ix.entry(b.clone()).or_default();
-                    if v.last() != Some(&(i as u32)) {
-                        v.push(i as u32);
-                    }
-                }
-            }
-            ix
-        });
-        let mut hit = std::mem::take(&mut self.hit);
-        hit.clear();
-        hit.extend(changed_binds.iter().filter_map(|b| index.get(b)).flatten().copied());
-        hit.sort_unstable();
-        hit.dedup();
-        for &i in &hit {
-            let p = &self.rec.dyn_props[i as usize];
-            if !ui.tree.alive(p.id) {
-                continue;
-            }
-            let (expr, site) = (p.expr.clone(), p.site);
-            let v = self.eval_val(&expr, site);
-            Self::show(ui, &self.sheet, &mut self.rec.dyn_props[i as usize], v);
-        }
-        self.hit = hit;
     }
 
     /// Applies what changed since the last update (bindings, the window, running tweens).
@@ -770,38 +1002,100 @@ impl Doc {
             self.update_units(ui);
             return false;
         }
+        self.ensure_plan();
         let tweening = std::mem::replace(&mut self.tweening, false);
         self.last_key = Some(key);
-        let changed_binds = std::mem::take(&mut self.changed_binds);
-        // The lets and latches whose value moved (a window change re-evaluates everything).
-        let mut moved = HashSet::default();
-        self.eval_decls(Some(&mut moved));
-        if !window && !tweening && moved.is_empty() {
-            // Only bindings moved (a karaoke line's light every frame): visit just the
-            // expressions that read them, not every expression of the doc.
-            self.update_binds(ui, &changed_binds);
-            self.units_touched(&changed_binds, &moved, false);
-            self.update_units(ui);
-            return self.tweening;
-        }
-        let mut props = self.rec.take_props();
-        props.retain(|p| ui.tree.alive(p.id));
-        for p in props.iter_mut() {
-            let reads = all
-                || (window && p.window)
-                || (tweening && p.tween)
-                || p.binds.iter().any(|b| changed_binds.contains(b))
-                || p.names.iter().any(|n| moved.contains(n));
-            if !reads {
-                continue;
+        let mut changed_binds = std::mem::take(&mut self.scratch_binds);
+        std::mem::swap(&mut self.changed_binds, &mut changed_binds);
+        self.propagate_decls(all, window, tweening, &changed_binds);
+        if all {
+            self.recompile_stale_props();
+            for p in &mut self.rec.dyn_props {
+                if !ui.tree.alive(p.id) {
+                    continue;
+                }
+                let mut ctx = EvalCtx {
+                    sheet: &self.sheet,
+                    decl_vals: &self.decl_vals,
+                    lets: &self.lets,
+                    values: &self.values,
+                    tweens: &mut self.tweens,
+                    win: self.win,
+                    now: self.now,
+                    site: p.site,
+                    tweening: false,
+                };
+                let v = p.compiled.eval(&mut ctx, &mut self.eval_regs);
+                self.tweening |= ctx.tweening;
+                Self::show(ui, &self.sheet, p, v);
             }
-            let v = self.eval_val(&p.expr, p.site);
-            Self::show(ui, &self.sheet, p, v);
+        } else {
+            self.ensure_prop_index();
+            self.hit.clear();
+            if let Some(ix) = &self.rec.bind_index {
+                if window {
+                    self.hit.extend_from_slice(&ix.window);
+                }
+                if tweening {
+                    self.hit.extend_from_slice(&ix.tween);
+                }
+                for b in &changed_binds {
+                    if let Some(list) = ix.binds.get(b) {
+                        self.hit.extend_from_slice(list);
+                    }
+                }
+                for &slot in &self.moved_decls {
+                    if let Some(list) = ix.decls.get(slot as usize) {
+                        self.hit.extend_from_slice(list);
+                    }
+                }
+            }
+            if self.hit.len() > 1 {
+                self.hit.sort_unstable();
+                self.hit.dedup();
+            }
+            for &idx in &self.hit {
+                let p = &mut self.rec.dyn_props[idx as usize];
+                if !ui.tree.alive(p.id) {
+                    continue;
+                }
+                let mut ctx = EvalCtx {
+                    sheet: &self.sheet,
+                    decl_vals: &self.decl_vals,
+                    lets: &self.lets,
+                    values: &self.values,
+                    tweens: &mut self.tweens,
+                    win: self.win,
+                    now: self.now,
+                    site: p.site,
+                    tweening: false,
+                };
+                let v = p.compiled.eval(&mut ctx, &mut self.eval_regs);
+                self.tweening |= ctx.tweening;
+                Self::show(ui, &self.sheet, p, v);
+            }
         }
-        // Expressions registered while applying (none today) are kept.
-        self.rec.put_props(props);
-        self.units_touched(&changed_binds, &moved, window);
+        if !self.rec.unit_progs.is_empty() {
+            let mut moved_names = std::mem::take(&mut self.moved_names);
+            moved_names.clear();
+            for &slot in &self.moved_decls {
+                let (name, is_final) = self.plan.decls[slot as usize].name_and_final();
+                if is_final {
+                    moved_names.insert(name.to_string());
+                }
+            }
+            self.units_touched(&changed_binds, &moved_names, window);
+            moved_names.clear();
+            self.moved_names = moved_names;
+        }
         self.update_units(ui);
+        for mut s in changed_binds.drain() {
+            if s.capacity() <= 128 && self.str_pool.len() < 64 {
+                s.clear();
+                self.str_pool.push(s);
+            }
+        }
+        self.scratch_binds = changed_binds;
         self.tweening
     }
 
@@ -1086,7 +1380,10 @@ impl Doc {
             }
         }
         if !self.changed_binds.contains(name) {
-            self.changed_binds.insert(name.to_string());
+            let mut key = self.str_pool.pop().unwrap_or_default();
+            key.clear();
+            key.push_str(name);
+            self.changed_binds.insert(key);
         }
         if let Some(list) = self.rec.binds.get_mut(name) {
             list.retain(|(id, _)| ui.tree.alive(*id));
@@ -1265,9 +1562,35 @@ impl Doc {
             _ => v,
         };
         if has_expr(v) {
+            self.ensure_plan();
             let site = property_site(id, k);
-            let now = self.eval_val(v, site);
-            self.rec.push_prop(DynProp::new(id, k, v.clone(), Some(now.clone())));
+            let (compiled, deps) = CompiledVal::compile(&self.sheet, &self.plan.final_slots, v);
+            let mut ctx = EvalCtx {
+                sheet: &self.sheet,
+                decl_vals: &self.decl_vals,
+                lets: &self.lets,
+                values: &self.values,
+                tweens: &mut self.tweens,
+                win: self.win,
+                now: self.now,
+                site,
+                tweening: false,
+            };
+            let now = compiled.eval(&mut ctx, &mut self.eval_regs);
+            self.tweening |= ctx.tweening;
+            self.rec.push_prop(DynProp {
+                id,
+                prop: k.to_string(),
+                expr: v.clone(),
+                compiled,
+                compiled_epoch: self.plan.epoch,
+                last: Some(now.clone()),
+                decl_slots: deps.decl_slots,
+                binds: deps.binds,
+                tween: deps.tween,
+                window: deps.window,
+                site,
+            });
             if !apply(ui, sheet, id, k, &now) {
                 return Err(Error::parse(line, format!("bad property {k}: {now:?}")));
             }
@@ -1277,5 +1600,120 @@ impl Doc {
             return Err(Error::parse(line, format!("bad property {k}: {v:?}")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytecode_short_circuit_and_cutoff_propagation() {
+        let src = r#"
+token base-pad = 12;
+let raw = $x * 2;
+let clamped = min(raw, 100);
+let derived = clamped + base-pad;
+latch wide { enter: window.w >= 800; keep: window.w >= 700; }
+let gated = $arm && tween(10, $flip, 200ms) > 0;
+let choice = wide ? derived : 0;
+Column #root {
+    Box #a { width: choice; height: derived; opacity: $arm || $fallback ? 1 : 0.25; }
+    Box #b { padding: clamped, base-pad; bg: mix(#000000, #ffffff, clamp($t, 0, 1)); }
+}
+"#;
+        let mut ui = Ui::new(900, 600, 1.0);
+        let mut doc = Doc::new(parse(src).unwrap());
+        doc.set(&mut ui, "x", 30.0);
+        doc.set(&mut ui, "arm", false);
+        doc.set(&mut ui, "flip", false);
+        doc.set(&mut ui, "fallback", false);
+        doc.set(&mut ui, "t", 0.5);
+        let root = ui.tree.root();
+        doc.build(&mut ui, root).unwrap();
+        doc.update(&mut ui);
+        assert_eq!(doc.num("raw"), 60.0);
+        assert_eq!(doc.num("clamped"), 60.0);
+        assert_eq!(doc.num("derived"), 72.0);
+        assert!(doc.flag("wide"));
+        assert_eq!(doc.num("choice"), 72.0);
+        // Short-circuit: `$arm` is false, so `tween(...)` inside `gated` was never instantiated.
+        assert_eq!(doc.tweens.len(), 0);
+        let a = doc.id("a");
+        let b = doc.id("b");
+        assert_eq!(ui.tree.el(a).layout().width, Len::Px(72.0));
+        assert!((ui.tree.el(a).visual().opacity - 0.25).abs() < 1e-4);
+        assert_eq!(ui.tree.el(b).layout().padding, [60.0, 12.0, 60.0, 12.0]);
+
+        // Move `$x` past the clamp ceiling twice: the second move is cut off at `clamped`.
+        doc.set(&mut ui, "x", 60.0);
+        doc.update(&mut ui);
+        assert_eq!(doc.num("clamped"), 100.0);
+        assert_eq!(doc.num("derived"), 112.0);
+        assert_eq!(ui.tree.el(a).layout().width, Len::Px(112.0));
+
+        doc.set(&mut ui, "x", 80.0);
+        doc.update(&mut ui);
+        assert_eq!(doc.num("raw"), 160.0);
+        assert_eq!(doc.num("clamped"), 100.0);
+        // Only slot 0 (`raw`) moved; `clamped`, `derived`, `choice` were cut off.
+        assert_eq!(doc.moved_decls, [0]);
+        assert!(doc.hit.is_empty(), "cutoff prevented unnecessary dyn_prop re-evaluation");
+
+        // Latch stays `true` inside hysteresis band [700, 800): cut off, downstream untouched.
+        ui.resize(750, 600, 1.0);
+        doc.update(&mut ui);
+        assert!(doc.flag("wide"));
+        assert!(doc.moved_decls.is_empty());
+
+        // Dropping below 700 flips the latch and updates `#a.width`.
+        ui.resize(650, 600, 1.0);
+        doc.update(&mut ui);
+        assert!(!doc.flag("wide"));
+        assert_eq!(doc.num("choice"), 0.0);
+        assert_eq!(ui.tree.el(a).layout().width, Len::Px(0.0));
+    }
+
+    #[test]
+    fn reload_recompiles_decl_plan_and_surviving_mounted_props() {
+        let host = r#"
+let w = $x * 2;
+Column #root {
+    Box #box { width: w; height: 20; }
+}
+"#;
+        let frag = parse_fragment(
+            "component Badge() { Box #b { width: $n + 10; height: 10; } }",
+            &Profile { kinds: &["Box"], props: &["width", "height"], max_bytes: 1024, max_nodes: 16 },
+            None,
+        )
+        .unwrap();
+        let mut ui = Ui::new(800, 600, 1.0);
+        let mut doc = Doc::new(parse(host).unwrap());
+        doc.set(&mut ui, "x", 50.0);
+        let root = ui.tree.root();
+        doc.build(&mut ui, root).unwrap();
+        let m = doc.mount(&mut ui, doc.id("root"), &frag, "Badge", &[], "m:").unwrap();
+        doc.set_in(&mut ui, &m, "n", 5.0);
+        doc.update(&mut ui);
+        let bx = doc.id("box");
+        let mb = doc.get_in(&m, "b").unwrap();
+        assert_eq!(ui.tree.el(bx).layout().width, Len::Px(100.0));
+        assert_eq!(ui.tree.el(mb).layout().width, Len::Px(15.0));
+
+        // Reload shifts `w` from slot 0 to slot 1 and changes its formula.
+        let reloaded = r#"
+let offset = 25;
+let w = $x * 3 + offset;
+Column #root {
+    Box #box { width: w; height: 20; }
+}
+"#;
+        doc.reload(&mut ui, parse(reloaded).unwrap()).unwrap();
+        doc.update(&mut ui);
+        assert_eq!(ui.tree.el(bx).layout().width, Len::Px(175.0));
+        doc.set_in(&mut ui, &m, "n", 20.0);
+        doc.update(&mut ui);
+        assert_eq!(ui.tree.el(mb).layout().width, Len::Px(30.0));
     }
 }

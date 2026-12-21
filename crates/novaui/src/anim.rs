@@ -374,34 +374,71 @@ pub(crate) struct Anim {
     pub(crate) tween: Tween,
 }
 
-/// y(x) of a CSS cubic-bezier with P0 = (0,0), P3 = (1,1) (Newton + bisection on x(t)).
+/// y(x) of a CSS cubic-bezier with P0 = (0, 0), P3 = (1, 1) (Horner evaluation + bracketed
+/// Halley solver on x(t)).
 pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    let bx = |t: f32| 3.0 * (1.0 - t) * (1.0 - t) * t * x1 + 3.0 * (1.0 - t) * t * t * x2 + t * t * t;
-    let by = |t: f32| 3.0 * (1.0 - t) * (1.0 - t) * t * y1 + 3.0 * (1.0 - t) * t * t * y2 + t * t * t;
-    let dx = |t: f32| 3.0 * (1.0 - t) * (1.0 - t) * x1 + 6.0 * (1.0 - t) * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    if x.is_nan() {
+        return 0.0;
+    }
+    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return x;
+    }
+    if x1 == y1 && x2 == y2 {
+        return x;
+    }
+
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+    let sample_y = |t: f32| ((ay * t + by) * t + cy) * t;
+
+    // Exact closed forms for x(t) = t^3 (e.g. Decelerate) and x(t) = 1 - (1 - t)^3 (Accelerate).
+    if x1 == 0.0 && x2 == 0.0 {
+        return sample_y(x.cbrt());
+    }
+    if x1 == 1.0 && x2 == 1.0 {
+        return sample_y(1.0 - (1.0 - x).cbrt());
+    }
+
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
     let mut t = x;
-    for _ in 0..8 {
-        let e = bx(t) - x;
-        let d = dx(t);
-        if e.abs() < 1e-5 {
-            return by(t);
-        }
-        if d.abs() < 1e-6 {
+    for _ in 0..12 {
+        let e = ((ax * t + bx) * t + cx) * t - x;
+        if e.abs() < 1e-6 {
             break;
         }
-        t = (t - e / d).clamp(0.0, 1.0);
-    }
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..30 {
-        t = (lo + hi) * 0.5;
-        if bx(t) < x {
+        if e < 0.0 {
             lo = t;
         } else {
             hi = t;
         }
+        if hi - lo < 1e-6 {
+            t = 0.5 * (lo + hi);
+            break;
+        }
+        let d = (3.0 * ax * t + 2.0 * bx) * t + cx;
+        let d2 = 6.0 * ax * t + 2.0 * bx;
+        let denom = 2.0 * d * d - e * d2;
+        let t_next = if denom.abs() > 1e-12 {
+            t - (2.0 * e * d) / denom
+        } else if d.abs() > 1e-12 {
+            t - e / d
+        } else {
+            0.5 * (lo + hi)
+        };
+        t = if t_next > lo && t_next < hi { t_next } else { 0.5 * (lo + hi) };
     }
-    by(t)
+    sample_y(t)
 }
 
 impl Ease {

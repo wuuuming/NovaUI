@@ -151,8 +151,88 @@ fn tween_mirror(k: f32) -> f32 {
     1.0 - k.clamp(0.0, 1.0)
 }
 
-pub(super) struct Eval<'a> {
+/// Dependencies discovered while compiling an expression or property value.
+#[derive(Default)]
+pub(super) struct CompileDeps {
+    pub(super) decl_slots: Vec<u32>,
+    pub(super) binds: Vec<String>,
+    pub(super) window: bool,
+    pub(super) tween: bool,
+    pub(super) forward_ref: bool,
+}
+
+impl CompileDeps {
+    pub(super) fn finish(&mut self) {
+        self.decl_slots.sort_unstable();
+        self.decl_slots.dedup();
+        self.binds.sort();
+        self.binds.dedup();
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.decl_slots.extend(other.decl_slots);
+        self.binds.extend(other.binds);
+        self.window |= other.window;
+        self.tween |= other.tween;
+        self.forward_ref |= other.forward_ref;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OpCode {
+    Const { dst: u32, idx: u32 },
+    ConstNum { dst: u32, val: f32 },
+    ConstBool { dst: u32, val: bool },
+    WinW { dst: u32 },
+    WinH { dst: u32 },
+    WinFull { dst: u32 },
+    WinMax { dst: u32 },
+    DeclSlot { dst: u32, slot: u32 },
+    LetLookup { dst: u32, idx: u32 },
+    Bind { dst: u32, idx: u32 },
+    Not { dst: u32, src: u32 },
+    Neg { dst: u32, src: u32 },
+    ToBool { dst: u32, src: u32 },
+    Arith { dst: u32, op: Op, a: u32, b: u32 },
+    Eq { dst: u32, a: u32, b: u32, invert: bool },
+    Jump { target: u32 },
+    JumpIfFalse { cond: u32, target: u32 },
+    JumpIfTrue { cond: u32, target: u32 },
+    Math { dst: u32, op: Math, arg_start: u32, arg_len: u32 },
+    Mix { dst: u32, arg_start: u32, arg_len: u32 },
+    Tween { dst: u32, arg_start: u32, arg_len: u32, call_site: u32 },
+}
+
+/// Flat register-machine bytecode compiled from an `Ex` AST.
+///
+/// Static tokens, numbers and colours are resolved once at compile time, declaration reads lower
+/// to dense slot indices (`DeclSlot`), and short-circuit operators (`&&`, `||`, `?:`) lower to
+/// explicit forward jumps so untaken branches (including `tween` sites) are skipped.
+pub(super) struct CompiledEx {
+    ops: Box<[OpCode]>,
+    consts: Box<[Val]>,
+    binds: Box<[String]>,
+    /// Fallback table for declarations that reference a name declared at or after themselves:
+    /// `(decl_name, fallback_const_idx)`.
+    let_names: Box<[(String, u32)]>,
+    arg_regs: Box<[u32]>,
+    num_regs: u32,
+}
+
+pub(super) enum CompiledItem {
+    Expr(CompiledEx),
+    Static(Val),
+}
+
+pub(super) enum CompiledVal {
+    Expr(CompiledEx),
+    List(Box<[CompiledItem]>),
+    Static(Val),
+}
+
+pub(super) struct EvalCtx<'a> {
     pub(super) sheet: &'a Sheet,
+    pub(super) decl_vals: &'a [Val],
     pub(super) lets: &'a HashMap<String, Val>,
     pub(super) values: &'a HashMap<String, Val>,
     pub(super) tweens: &'a mut HashMap<(u64, u32), Tween>,
@@ -162,158 +242,433 @@ pub(super) struct Eval<'a> {
     pub(super) tweening: bool,
 }
 
-impl Eval<'_> {
-    /// A property's value: an expression evaluated, a list's expressions each; anything else
-    /// as written.
-    pub(super) fn val(&mut self, v: &Val) -> Val {
-        match v {
-            Val::Expr(Expr(e)) => self.eval(e),
-            Val::List(l) => Val::List(
-                l.iter()
-                    .map(|x| match x {
-                        Val::Expr(Expr(e)) => self.eval(e),
-                        o => o.clone(),
-                    })
-                    .collect(),
-            ),
-            o => o.clone(),
+fn resolve_static_name(sheet: &Sheet, n: &str) -> Val {
+    let id = Val::Ident(n.to_string());
+    if let Some(x) = resolve_num(sheet, &id) {
+        return Val::Num(x);
+    }
+    if n != "none" {
+        if let Some(c) = resolve_color(sheet, &id) {
+            return Val::Color(c);
         }
     }
+    id
+}
 
-    fn name(&self, n: &str) -> Val {
-        match n {
-            "window.w" => return Val::Num(self.win.w),
-            "window.h" => return Val::Num(self.win.h),
-            "window.fullscreen" => return Val::Bool(self.win.fullscreen),
-            "window.maximized" => return Val::Bool(self.win.maximized),
-            _ => {}
-        }
-        if let Some(v) = self.lets.get(n) {
-            return v.clone();
-        }
-        let id = Val::Ident(n.to_string());
-        if let Some(x) = resolve_num(self.sheet, &id) {
-            return Val::Num(x);
-        }
-        if n != "none" {
-            if let Some(c) = resolve_color(self.sheet, &id) {
-                return Val::Color(c);
-            }
-        }
-        id
-    }
-
-    fn n(&mut self, e: &Ex) -> f32 {
-        let v = self.eval(e);
-        num(&v, self.sheet)
-    }
-
-    pub(super) fn eval(&mut self, e: &Ex) -> Val {
-        match e {
-            Ex::Lit(v) => v.clone(),
-            Ex::Name(n) => self.name(n),
-            Ex::Bind(b) => self.values.get(b).cloned().unwrap_or(Val::Num(0.0)),
-            Ex::Not(a) => {
-                let v = self.eval(a);
-                Val::Bool(!truth(&v))
-            }
-            Ex::Neg(a) => Val::Num(-self.n(a)),
-            Ex::Tern(c, a, b) => {
-                let c = self.eval(c);
-                if truth(&c) {
-                    self.eval(a)
-                } else {
-                    self.eval(b)
-                }
-            }
-            Ex::Bin(op, a, b) => match op {
-                Op::Or => {
-                    let a = self.eval(a);
-                    if truth(&a) {
-                        Val::Bool(true)
-                    } else {
-                        let b = self.eval(b);
-                        Val::Bool(truth(&b))
-                    }
-                }
-                Op::And => {
-                    let a = self.eval(a);
-                    if !truth(&a) {
-                        Val::Bool(false)
-                    } else {
-                        let b = self.eval(b);
-                        Val::Bool(truth(&b))
-                    }
-                }
-                Op::Eq | Op::Ne => {
-                    let (a, b) = (self.eval(a), self.eval(b));
-                    Val::Bool(equal(self.sheet, &a, &b) == (*op == Op::Eq))
-                }
-                _ => {
-                    let (a, b) = (self.n(a), self.n(b));
-                    arith(*op, a, b)
-                }
-            },
-            Ex::Call(f, args, site) => self.call(f, args, *site),
-        }
-    }
-
-    fn call(&mut self, f: &str, args: &[Ex], site: u32) -> Val {
-        if f == "mix" {
-            // mix(a, b, t): colours or numbers.
-            let (a, b) = (args.first().map(|a| self.eval(a)), args.get(1).map(|b| self.eval(b)));
-            let t = args.get(2).map_or(0.0, |t| self.n(t));
-            return mix(self.sheet, a.as_ref(), b.as_ref(), t);
-        }
-        if f == "tween" {
-            // tween(value, across, duration): the value, eased from where it was over
-            // `duration` (smootherstep) each time `across` flips; follows it exactly otherwise.
-            // A flip back while it runs retraces the curve from where it stands (the same
-            // place and speed, the time it already went left to go back), not a whole
-            // `duration` from rest: flipping it fast keeps up with the hand.
-            let target = args.first().map_or(0.0, |a| self.n(a));
-            let across = args.get(1).map(|a| {
-                let v = self.eval(a);
-                truth(&v)
-            });
-            let dur = args.get(2).map_or(0.3, |a| self.n(a)) as f64;
-            let key = (self.site, site);
-            let now = self.now;
-            let t = self.tweens.entry(key).or_insert(Tween {
-                across: across.unwrap_or(false),
-                from: target,
-                t0: now - 10.0,
-                out: target,
-                running: false,
-                goal: target,
-                k: 1.0,
-            });
-            if across.is_some_and(|a| a != t.across) {
-                t.across = across.unwrap();
-                // Running: back along the curve from its mirror point (same place, same speed).
-                let back = if t.running { tween_mirror(t.k) } else { 0.0 };
-                t.from = if t.running { t.goal } else { t.out };
-                t.t0 = now - f64::from(back) * dur;
-                t.running = true;
-            }
-            let k = if dur > 0.0 { ((now - t.t0) / dur) as f32 } else { 1.0 };
-            t.goal = target;
-            t.k = k.min(1.0);
-            if k >= 1.0 {
-                t.running = false;
-                t.out = target;
-            } else {
-                t.out = t.from + (target - t.from) * smootherstep(k);
-                self.tweening = true;
-            }
-            return Val::Num(t.out);
-        }
-        let v: Vec<f32> = args.iter().map(|a| self.n(a)).collect();
-        Val::Num(Math::parse(f).run(v.len(), |i| v.get(i).copied().unwrap_or(0.0)))
+fn collect_static_binds(v: &Val, out: &mut Vec<String>) {
+    match v {
+        Val::Bind(b) => out.push(b.clone()),
+        Val::List(l) => l.iter().for_each(|x| collect_static_binds(x, out)),
+        _ => {}
     }
 }
 
-#[derive(Clone, Copy)]
+struct Compiler<'a> {
+    sheet: &'a Sheet,
+    visible_decls: &'a HashMap<String, u32>,
+    all_decls: Option<&'a HashMap<String, u32>>,
+    ops: Vec<OpCode>,
+    consts: Vec<Val>,
+    binds: Vec<String>,
+    let_names: Vec<(String, u32)>,
+    arg_regs: Vec<u32>,
+    num_regs: u32,
+    deps: CompileDeps,
+}
+
+impl<'a> Compiler<'a> {
+    fn new(
+        sheet: &'a Sheet,
+        visible_decls: &'a HashMap<String, u32>,
+        all_decls: Option<&'a HashMap<String, u32>>,
+    ) -> Self {
+        Compiler {
+            sheet,
+            visible_decls,
+            all_decls,
+            ops: Vec::new(),
+            consts: Vec::new(),
+            binds: Vec::new(),
+            let_names: Vec::new(),
+            arg_regs: Vec::new(),
+            num_regs: 1,
+            deps: CompileDeps::default(),
+        }
+    }
+
+    fn alloc_reg(&mut self) -> u32 {
+        let r = self.num_regs;
+        self.num_regs += 1;
+        r
+    }
+
+    fn push_const(&mut self, v: Val) -> u32 {
+        let idx = self.consts.len() as u32;
+        self.consts.push(v);
+        idx
+    }
+
+    fn emit_val(&mut self, dst: u32, v: Val) {
+        match v {
+            Val::Num(val) => self.ops.push(OpCode::ConstNum { dst, val }),
+            Val::Bool(val) => self.ops.push(OpCode::ConstBool { dst, val }),
+            other => {
+                let idx = self.push_const(other);
+                self.ops.push(OpCode::Const { dst, idx });
+            }
+        }
+    }
+
+    fn intern_bind(&mut self, b: &str) -> u32 {
+        if let Some(i) = self.binds.iter().position(|x| x == b) {
+            return i as u32;
+        }
+        let idx = self.binds.len() as u32;
+        self.binds.push(b.to_string());
+        self.deps.binds.push(b.to_string());
+        idx
+    }
+
+    fn compile(&mut self, e: &Ex) -> u32 {
+        let r = self.alloc_reg();
+        self.compile_into(e, r);
+        r
+    }
+
+    fn compile_into(&mut self, e: &Ex, dst: u32) {
+        match e {
+            Ex::Lit(v) => self.emit_val(dst, v.clone()),
+            Ex::Name(n) => match n.as_str() {
+                "window.w" => {
+                    self.deps.window = true;
+                    self.ops.push(OpCode::WinW { dst });
+                }
+                "window.h" => {
+                    self.deps.window = true;
+                    self.ops.push(OpCode::WinH { dst });
+                }
+                "window.fullscreen" => {
+                    self.deps.window = true;
+                    self.ops.push(OpCode::WinFull { dst });
+                }
+                "window.maximized" => {
+                    self.deps.window = true;
+                    self.ops.push(OpCode::WinMax { dst });
+                }
+                _ => {
+                    if let Some(&slot) = self.visible_decls.get(n) {
+                        self.deps.decl_slots.push(slot);
+                        self.ops.push(OpCode::DeclSlot { dst, slot });
+                    } else if self.all_decls.is_some_and(|all| all.contains_key(n)) {
+                        let fb = self.push_const(resolve_static_name(self.sheet, n));
+                        let idx = self.let_names.len() as u32;
+                        self.let_names.push((n.clone(), fb));
+                        self.deps.forward_ref = true;
+                        self.ops.push(OpCode::LetLookup { dst, idx });
+                    } else {
+                        let resolved = resolve_static_name(self.sheet, n);
+                        self.emit_val(dst, resolved);
+                    }
+                }
+            },
+            Ex::Bind(b) => {
+                let idx = self.intern_bind(b);
+                self.ops.push(OpCode::Bind { dst, idx });
+            }
+            Ex::Not(a) => {
+                let src = self.compile(a);
+                self.ops.push(OpCode::Not { dst, src });
+            }
+            Ex::Neg(a) => {
+                let src = self.compile(a);
+                self.ops.push(OpCode::Neg { dst, src });
+            }
+            Ex::Tern(c, a, b) => {
+                let cond = self.compile(c);
+                let j_else = self.ops.len();
+                self.ops.push(OpCode::JumpIfFalse { cond, target: 0 });
+                self.compile_into(a, dst);
+                let j_end = self.ops.len();
+                self.ops.push(OpCode::Jump { target: 0 });
+                let else_pc = self.ops.len() as u32;
+                self.ops[j_else] = OpCode::JumpIfFalse { cond, target: else_pc };
+                self.compile_into(b, dst);
+                let end_pc = self.ops.len() as u32;
+                self.ops[j_end] = OpCode::Jump { target: end_pc };
+            }
+            Ex::Bin(Op::Or, a, b) => {
+                let ra = self.compile(a);
+                self.ops.push(OpCode::ToBool { dst, src: ra });
+                let j_end = self.ops.len();
+                self.ops.push(OpCode::JumpIfTrue { cond: dst, target: 0 });
+                let rb = self.compile(b);
+                self.ops.push(OpCode::ToBool { dst, src: rb });
+                let end_pc = self.ops.len() as u32;
+                self.ops[j_end] = OpCode::JumpIfTrue { cond: dst, target: end_pc };
+            }
+            Ex::Bin(Op::And, a, b) => {
+                let ra = self.compile(a);
+                self.ops.push(OpCode::ToBool { dst, src: ra });
+                let j_end = self.ops.len();
+                self.ops.push(OpCode::JumpIfFalse { cond: dst, target: 0 });
+                let rb = self.compile(b);
+                self.ops.push(OpCode::ToBool { dst, src: rb });
+                let end_pc = self.ops.len() as u32;
+                self.ops[j_end] = OpCode::JumpIfFalse { cond: dst, target: end_pc };
+            }
+            Ex::Bin(op @ (Op::Eq | Op::Ne), a, b) => {
+                let ra = self.compile(a);
+                let rb = self.compile(b);
+                self.ops.push(OpCode::Eq { dst, a: ra, b: rb, invert: *op == Op::Ne });
+            }
+            Ex::Bin(op, a, b) => {
+                let ra = self.compile(a);
+                let rb = self.compile(b);
+                self.ops.push(OpCode::Arith { dst, op: *op, a: ra, b: rb });
+            }
+            Ex::Call(f, args, site) => {
+                if f == "mix" {
+                    let arg_list: Vec<u32> = args.iter().take(3).map(|a| self.compile(a)).collect();
+                    let arg_start = self.arg_regs.len() as u32;
+                    let arg_len = arg_list.len() as u32;
+                    self.arg_regs.extend_from_slice(&arg_list);
+                    self.ops.push(OpCode::Mix { dst, arg_start, arg_len });
+                } else if f == "tween" {
+                    self.deps.tween = true;
+                    let arg_list: Vec<u32> = args.iter().take(3).map(|a| self.compile(a)).collect();
+                    let arg_start = self.arg_regs.len() as u32;
+                    let arg_len = arg_list.len() as u32;
+                    self.arg_regs.extend_from_slice(&arg_list);
+                    self.ops.push(OpCode::Tween { dst, arg_start, arg_len, call_site: *site });
+                } else {
+                    let arg_list: Vec<u32> = args.iter().map(|a| self.compile(a)).collect();
+                    let arg_start = self.arg_regs.len() as u32;
+                    let arg_len = arg_list.len() as u32;
+                    self.arg_regs.extend_from_slice(&arg_list);
+                    self.ops.push(OpCode::Math { dst, op: Math::parse(f), arg_start, arg_len });
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> (CompiledEx, CompileDeps) {
+        self.deps.finish();
+        (
+            CompiledEx {
+                ops: self.ops.into_boxed_slice(),
+                consts: self.consts.into_boxed_slice(),
+                binds: self.binds.into_boxed_slice(),
+                let_names: self.let_names.into_boxed_slice(),
+                arg_regs: self.arg_regs.into_boxed_slice(),
+                num_regs: self.num_regs,
+            },
+            self.deps,
+        )
+    }
+}
+
+impl CompiledEx {
+    pub(super) fn compile(
+        sheet: &Sheet,
+        visible_decls: &HashMap<String, u32>,
+        all_decls: Option<&HashMap<String, u32>>,
+        e: &Ex,
+    ) -> (Self, CompileDeps) {
+        let mut c = Compiler::new(sheet, visible_decls, all_decls);
+        c.compile_into(e, 0);
+        c.finish()
+    }
+
+    pub(super) fn eval(&self, ctx: &mut EvalCtx<'_>, regs: &mut Vec<Val>) -> Val {
+        let needed = self.num_regs as usize;
+        if regs.len() < needed {
+            regs.resize(needed, Val::Num(0.0));
+        }
+        let mut pc = 0usize;
+        while pc < self.ops.len() {
+            match self.ops[pc] {
+                OpCode::Const { dst, idx } => {
+                    regs[dst as usize] = self.consts[idx as usize].clone();
+                }
+                OpCode::ConstNum { dst, val } => {
+                    regs[dst as usize] = Val::Num(val);
+                }
+                OpCode::ConstBool { dst, val } => {
+                    regs[dst as usize] = Val::Bool(val);
+                }
+                OpCode::WinW { dst } => {
+                    regs[dst as usize] = Val::Num(ctx.win.w);
+                }
+                OpCode::WinH { dst } => {
+                    regs[dst as usize] = Val::Num(ctx.win.h);
+                }
+                OpCode::WinFull { dst } => {
+                    regs[dst as usize] = Val::Bool(ctx.win.fullscreen);
+                }
+                OpCode::WinMax { dst } => {
+                    regs[dst as usize] = Val::Bool(ctx.win.maximized);
+                }
+                OpCode::DeclSlot { dst, slot } => {
+                    regs[dst as usize] = ctx.decl_vals.get(slot as usize).cloned().unwrap_or(Val::Num(0.0));
+                }
+                OpCode::LetLookup { dst, idx } => {
+                    let (ref name, fb) = self.let_names[idx as usize];
+                    regs[dst as usize] =
+                        ctx.lets.get(name).cloned().unwrap_or_else(|| self.consts[fb as usize].clone());
+                }
+                OpCode::Bind { dst, idx } => {
+                    let name = &self.binds[idx as usize];
+                    regs[dst as usize] = ctx.values.get(name).cloned().unwrap_or(Val::Num(0.0));
+                }
+                OpCode::Not { dst, src } => {
+                    regs[dst as usize] = Val::Bool(!truth(&regs[src as usize]));
+                }
+                OpCode::Neg { dst, src } => {
+                    regs[dst as usize] = Val::Num(-num(&regs[src as usize], ctx.sheet));
+                }
+                OpCode::ToBool { dst, src } => {
+                    regs[dst as usize] = Val::Bool(truth(&regs[src as usize]));
+                }
+                OpCode::Arith { dst, op, a, b } => {
+                    let a = num(&regs[a as usize], ctx.sheet);
+                    let b = num(&regs[b as usize], ctx.sheet);
+                    regs[dst as usize] = arith(op, a, b);
+                }
+                OpCode::Eq { dst, a, b, invert } => {
+                    let eq = equal(ctx.sheet, &regs[a as usize], &regs[b as usize]);
+                    regs[dst as usize] = Val::Bool(eq ^ invert);
+                }
+                OpCode::Jump { target } => {
+                    pc = target as usize;
+                    continue;
+                }
+                OpCode::JumpIfFalse { cond, target } => {
+                    if !truth(&regs[cond as usize]) {
+                        pc = target as usize;
+                        continue;
+                    }
+                }
+                OpCode::JumpIfTrue { cond, target } => {
+                    if truth(&regs[cond as usize]) {
+                        pc = target as usize;
+                        continue;
+                    }
+                }
+                OpCode::Math { dst, op, arg_start, arg_len } => {
+                    let start = arg_start as usize;
+                    let args = &self.arg_regs[start..start + arg_len as usize];
+                    let out = op.run(args.len(), |i| args.get(i).map_or(0.0, |&r| num(&regs[r as usize], ctx.sheet)));
+                    regs[dst as usize] = Val::Num(out);
+                }
+                OpCode::Mix { dst, arg_start, arg_len } => {
+                    let start = arg_start as usize;
+                    let args = &self.arg_regs[start..start + arg_len as usize];
+                    let a = args.first().map(|&r| &regs[r as usize]);
+                    let b = args.get(1).map(|&r| &regs[r as usize]);
+                    let t = args.get(2).map_or(0.0, |&r| num(&regs[r as usize], ctx.sheet));
+                    regs[dst as usize] = mix(ctx.sheet, a, b, t);
+                }
+                OpCode::Tween { dst, arg_start, arg_len, call_site } => {
+                    // tween(value, across, duration): the value, eased from where it was over
+                    // `duration` (smootherstep) each time `across` flips; follows it exactly
+                    // otherwise. A flip back while it runs retraces the curve from where it stands
+                    // (the same place and speed, the time it already went left to go back), not a
+                    // whole `duration` from rest: flipping it fast keeps up with the hand.
+                    let start = arg_start as usize;
+                    let args = &self.arg_regs[start..start + arg_len as usize];
+                    let target = args.first().map_or(0.0, |&r| num(&regs[r as usize], ctx.sheet));
+                    let across = args.get(1).map(|&r| truth(&regs[r as usize]));
+                    let dur = args.get(2).map_or(0.3, |&r| num(&regs[r as usize], ctx.sheet)) as f64;
+                    let key = (ctx.site, call_site);
+                    let now = ctx.now;
+                    let t = ctx.tweens.entry(key).or_insert(Tween {
+                        across: across.unwrap_or(false),
+                        from: target,
+                        t0: now - 10.0,
+                        out: target,
+                        running: false,
+                        goal: target,
+                        k: 1.0,
+                    });
+                    if across.is_some_and(|a| a != t.across) {
+                        t.across = across.unwrap();
+                        let back = if t.running { tween_mirror(t.k) } else { 0.0 };
+                        t.from = if t.running { t.goal } else { t.out };
+                        t.t0 = now - f64::from(back) * dur;
+                        t.running = true;
+                    }
+                    let k = if dur > 0.0 { ((now - t.t0) / dur) as f32 } else { 1.0 };
+                    t.goal = target;
+                    t.k = k.min(1.0);
+                    if !k.is_finite() || k >= 1.0 {
+                        t.running = false;
+                        t.out = target;
+                    } else {
+                        t.out = t.from + (target - t.from) * smootherstep(k);
+                        ctx.tweening = true;
+                    }
+                    regs[dst as usize] = Val::Num(t.out);
+                }
+            }
+            pc += 1;
+        }
+        std::mem::replace(&mut regs[0], Val::Num(0.0))
+    }
+}
+
+impl CompiledVal {
+    pub(super) fn compile(sheet: &Sheet, visible_decls: &HashMap<String, u32>, v: &Val) -> (Self, CompileDeps) {
+        match v {
+            Val::Expr(Expr(e)) => {
+                let (code, deps) = CompiledEx::compile(sheet, visible_decls, None, e);
+                (CompiledVal::Expr(code), deps)
+            }
+            Val::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                let mut deps = CompileDeps::default();
+                for item in items {
+                    match item {
+                        Val::Expr(Expr(e)) => {
+                            let (code, d) = CompiledEx::compile(sheet, visible_decls, None, e);
+                            deps.merge(d);
+                            out.push(CompiledItem::Expr(code));
+                        }
+                        other => {
+                            collect_static_binds(other, &mut deps.binds);
+                            out.push(CompiledItem::Static(other.clone()));
+                        }
+                    }
+                }
+                deps.finish();
+                (CompiledVal::List(out.into_boxed_slice()), deps)
+            }
+            other => {
+                let mut deps = CompileDeps::default();
+                collect_static_binds(other, &mut deps.binds);
+                deps.finish();
+                (CompiledVal::Static(other.clone()), deps)
+            }
+        }
+    }
+
+    pub(super) fn eval(&self, ctx: &mut EvalCtx<'_>, regs: &mut Vec<Val>) -> Val {
+        match self {
+            CompiledVal::Expr(code) => code.eval(ctx, regs),
+            CompiledVal::List(items) => Val::List(
+                items
+                    .iter()
+                    .map(|it| match it {
+                        CompiledItem::Expr(code) => code.eval(ctx, regs),
+                        CompiledItem::Static(v) => v.clone(),
+                    })
+                    .collect(),
+            ),
+            CompiledVal::Static(v) => v.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Math {
     Min,
     Max,

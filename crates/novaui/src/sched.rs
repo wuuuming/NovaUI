@@ -297,6 +297,8 @@ impl Clock {
 pub(crate) struct SubSlot {
     /// Already queued in this round of the flush (a subscriber hears a model once per round).
     queued: Cell<bool>,
+    /// Topological priority depth (lower settles first; default 0).
+    depth: u16,
     msg: Message,
 }
 
@@ -305,9 +307,23 @@ pub(crate) struct SubSlot {
 /// unsubscribes.
 pub struct Subscription(#[allow(dead_code)] Rc<SubSlot>);
 
+struct NotifiedQueue {
+    queue: Vec<Rc<SubSlot>>,
+    /// True when any queued slot has `depth > 0`; skips sorting in O(1) on the depth-0 fast path.
+    has_ordered: bool,
+    /// Reusable `(depth, original_index)` scratch buffer for zero-alloc stable depth ordering.
+    order: Vec<(u16, usize)>,
+}
+
+impl NotifiedQueue {
+    const fn new() -> Self {
+        NotifiedQueue { queue: Vec::new(), has_ordered: false, order: Vec::new() }
+    }
+}
+
 thread_local! {
     /// Subscribers whose model changed, not yet delivered (the flush's queue).
-    static NOTIFIED: RefCell<Vec<Rc<SubSlot>>> = const { RefCell::new(Vec::new()) };
+    static NOTIFIED: RefCell<NotifiedQueue> = const { RefCell::new(NotifiedQueue::new()) };
 }
 
 /// A model's subscribers.
@@ -322,7 +338,13 @@ impl std::fmt::Debug for Subscribers {
 
 impl Subscribers {
     pub(crate) fn add(&mut self, msg: Message) -> Subscription {
-        let slot = Rc::new(SubSlot { queued: Cell::new(false), msg });
+        self.add_ordered(msg, 0)
+    }
+
+    /// Subscribes at topological priority `depth`: lower depths are delivered before higher depths
+    /// in the same flush round, preserving FIFO registration order within each depth.
+    pub(crate) fn add_ordered(&mut self, msg: Message, depth: u16) -> Subscription {
+        let slot = Rc::new(SubSlot { queued: Cell::new(false), depth, msg });
         register(&mut self.0, &slot);
         Subscription(slot)
     }
@@ -337,10 +359,13 @@ impl Subscribers {
             "a model with subscribers changed in after_layout (runtime.md: phase 5 must not notify models; it would restart the flush)"
         );
         NOTIFIED.with(|q| {
-            let mut q = q.borrow_mut();
+            let mut nq = q.borrow_mut();
             each_live(&mut self.0, |s| {
                 if !s.queued.replace(true) {
-                    q.push(s);
+                    if s.depth > 0 {
+                        nq.has_ordered = true;
+                    }
+                    nq.queue.push(s);
                 }
             });
         });
@@ -349,16 +374,34 @@ impl Subscribers {
 
 /// Whether a model change waits for the flush.
 pub(crate) fn notified() -> bool {
-    NOTIFIED.with(|q| !q.borrow().is_empty())
+    NOTIFIED.with(|q| !q.borrow().queue.is_empty())
 }
 
-/// The flush's next round: the subscribers notified since the last round, in order.
+/// The flush's next round: the subscribers notified since the last round, stably ordered by
+/// ascending `depth` (FIFO without sorting when all queued subscribers have `depth == 0`).
 pub(crate) fn take_notified(out: &mut Vec<Message>) {
     NOTIFIED.with(|q| {
-        for s in q.borrow_mut().drain(..) {
+        let mut nq = q.borrow_mut();
+        let ordered = std::mem::replace(&mut nq.has_ordered, false);
+        if !ordered || nq.queue.len() <= 1 {
+            for s in nq.queue.drain(..) {
+                s.queued.set(false);
+                out.push(s.msg.clone());
+            }
+            return;
+        }
+        let NotifiedQueue { queue, order, .. } = &mut *nq;
+        order.clear();
+        order.extend(queue.iter().enumerate().map(|(i, s)| (s.depth, i)));
+        // Unique original indices make in-place unstable sort strictly stable by `depth` with
+        // zero heap allocations.
+        order.sort_unstable();
+        for (_, idx) in order.drain(..) {
+            let s = &queue[idx];
             s.queued.set(false);
             out.push(s.msg.clone());
         }
+        queue.clear();
     });
 }
 
@@ -1127,5 +1170,88 @@ mod tests {
         assert!(waiting.pending());
         go.send(()).unwrap();
         assert_eq!(until(&mut ui, &mut app, &|| !waiting.pending()), [Msg::Done(1)]);
+    }
+
+    #[test]
+    fn ordered_subscribers_settle_diamond_without_glitches() {
+        use super::Subscribers;
+        use std::rc::Rc;
+
+        #[derive(Debug, PartialEq, Clone, Copy)]
+        enum Node {
+            Left,
+            Right,
+            Mid,
+            View,
+            View2,
+        }
+
+        struct Diamond {
+            source: i32,
+            left: i32,
+            right: i32,
+            mid: i32,
+            order: Vec<Node>,
+            observed: Vec<(i32, i32, i32, i32)>,
+        }
+
+        impl App for Diamond {
+            fn init(&mut self, _: &mut Ui) {}
+            fn event(&mut self, _: &mut Ui, ev: Event) {
+                let Event::Message(m) = ev else { return };
+                let &node = m.downcast_ref::<Node>().unwrap();
+                self.order.push(node);
+                match node {
+                    Node::Left => self.left = self.source * 2,
+                    Node::Right => self.right = self.source + 10,
+                    Node::Mid => self.mid = self.left + self.right,
+                    Node::View | Node::View2 => self.observed.push((self.source, self.left, self.right, self.mid)),
+                }
+            }
+            fn nc_hit(&self, _: &Ui, _: i32, _: i32) -> NcHit {
+                NcHit::Client
+            }
+        }
+
+        let mut ui = Ui::new(100, 100, 1.0);
+        let mut subs = Subscribers::default();
+        // Register in reverse topological order: depth 2, depth 1, then depth 0 (two siblings).
+        let _s_view = subs.add_ordered(Rc::new(Node::View), 2);
+        let _s_mid = subs.add_ordered(Rc::new(Node::Mid), 1);
+        let _s_view2 = subs.add_ordered(Rc::new(Node::View2), 2);
+        let _s_left = subs.add_ordered(Rc::new(Node::Left), 0);
+        let _s_right = subs.add_ordered(Rc::new(Node::Right), 0);
+
+        let mut app = Diamond { source: 5, left: 0, right: 0, mid: 0, order: Vec::new(), observed: Vec::new() };
+        subs.notify();
+        subs.notify(); // Duplicate notify in the same round stays coalesced.
+        crate::runner::deliver(&mut ui, &mut app, 1.0 / 60.0);
+
+        assert_eq!(app.order, [Node::Left, Node::Right, Node::Mid, Node::View, Node::View2]);
+        assert_eq!(app.observed, [(5, 10, 15, 25), (5, 10, 15, 25)]);
+    }
+
+    #[test]
+    fn depth_zero_subscribers_keep_fifo_order() {
+        use super::{take_notified, Subscribers};
+        use std::rc::Rc;
+
+        let mut subs = Subscribers::default();
+        let _a = subs.add(Rc::new(1u32));
+        let b = subs.add(Rc::new(2u32));
+        let _c = subs.add(Rc::new(3u32));
+        subs.notify();
+        subs.notify();
+        let mut out = Vec::new();
+        take_notified(&mut out);
+        let vals: Vec<u32> = out.iter().map(|m| *m.downcast_ref::<u32>().unwrap()).collect();
+        assert_eq!(vals, [1, 2, 3]);
+
+        drop(b);
+        out.clear();
+        subs.notify();
+        take_notified(&mut out);
+        let vals: Vec<u32> = out.iter().map(|m| *m.downcast_ref::<u32>().unwrap()).collect();
+        assert_eq!(vals, [1, 3]);
     }
 }

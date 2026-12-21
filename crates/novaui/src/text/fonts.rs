@@ -88,11 +88,16 @@ pub(crate) const SWEEP_SOFT: f32 = 0.6;
 pub(super) const SIZE_STEPS: f32 = 4.0;
 pub(super) const PHASES: f32 = 4.0;
 
-/// Coverage as blended: lifted a little (gamma 1/1.25). Blending linear coverage in sRGB thins
-/// light text on a dark ground (its antialiased edge reads darker than it is), and makes stem
-/// weight swing with where the stem falls on the grid; the lift evens both.
+/// Unbiased linear analytical coverage in `[0, 1]` stored directly in the A8 atlas.
+/// Keeping the atlas linear preserves exact subpixel coverage for both light-on-dark and
+/// dark-on-light compositing (polarity-aware stem contrast is applied in the renderers)
+/// and ensures accurate anti-aliased distance transforms for halos.
 pub(super) fn coverage(v: f32) -> f32 {
-    v.clamp(0.0, 1.0).powf(0.8)
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
 }
 
 /// The glyph's outline with its bounds taken from its curves. A variable font's glyph keeps the

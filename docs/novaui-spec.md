@@ -38,9 +38,10 @@ frames.
 | `trace` | `NOVAUI_TRACE` runtime counters (`runtime.md` §9) | — |
 | `platform` | `Window` (handle, state, requests), `run`, overlays (`run_overlay`, `spawn_overlay`, §7.2), `open` (a URL or a path, with the system's opener, off the UI thread), `locale`, per OS: window, custom caption, DPI, event loop, frame pacing, drag-drop, file pickers, clipboard | tree semantics |
 
-Crate-private: `render` (`primitive` — the closed primitive set and `Backend`; `batch` — instances
-and batches for the GPU backends; `software`, `vulkan`, `d3d11`), `runner` (the turn), `vector`
-(`Shape` fills). With the `backend` feature, `novaui::backend` exports `Backend`, `Software`,
+Crate-private: `render` (`primitive` — the closed primitive set and `Backend`; `batch` — ubershader
+and Early-Z instances/batches for the GPU backends; `slug` — band-accelerated quadratic Bézier
+curve table and CPU evaluator; `software`, `vulkan`, `d3d11`), `runner` (the turn), `vector`
+(`Shape` fills and curve export). With the `backend` feature, `novaui::backend` exports `Backend`, `Software`,
 `Vulkan` (not Windows), `D3d11` (Windows), the primitives `Draw`, `Prim` and `Target`, and `frame` for headless
 drivers.
 
@@ -67,7 +68,7 @@ The app talks to `app`, `sched`, `model`, `element`, `dsl` and `platform`.
    `Timer` (`at`, or `within(earliest, latest)`: a wake that may come early or late joins a
    nearby one, so a 10 Hz drift and a 1 Hz clock share wakes) and a `Ticker` while something
    moves every frame. Dropping a handle cancels it.
-4. `layout` runs only when an element needs layout. Taffy's cache recomputes only the changed subtrees. Changed rects become MOVE (same size) or PAINT (new size).
+4. `layout` runs only when an element needs layout. Elements whose outer dimensions are fully determined by their own style and parent act as relayout boundaries, isolating subtree layout changes from the rest of the tree; Taffy's cache recomputes only the changed subtrees. Changed rects become MOVE (same size) or PAINT (new size).
 5. `paint` re-records the display lists of PAINT elements (node-local, see MOVE). MOVE elements keep their list. Both add their old and new bounds to the damage of their layer. Text outside the inherited/render-target clip defers glyph preparation with a conservative ink-overhang guard. Deferred text is not runnable work; position/clip changes prepare it when it can re-enter. Layout still measures variable-height offscreen content when needed.
 6. `render` re-rasters damaged regions of visible layers, composites damaged canvas regions, and presents only the damage. Hidden-layer damage is retained for reveal but is not runnable work. Window exposure is a separate presentation request: unchanged canvas pixels are re-presented without rasterization. Every new canvas is initialized over its full extent before incremental rendering begins.
 7. If nothing needs layout or paint, nothing is animating and no ticker runs, the host sleeps until the next message, waker or the earliest armed timer. An unchanged window presents nothing: idle is zero frames (`principles.md` R1). A turn that drew nothing runs again no sooner than the next refresh (`runner::Pacer`): a drawn frame is paced by the swap chain, an undrawn turn by the refresh deadline.
@@ -89,7 +90,10 @@ Pacing: a flip-model swap chain with `SetMaximumFrameLatency(1)`, where the host
 - A scroll container is an offset group (or a layer) with a content offset. A virtualized list
   (`widgets::VirtualList`) keeps a screenful of rows (plus one either side), places them by
   translation and reuses a row that leaves the view for one that enters it: scrolling records
-  nothing again. A place can be carried (a drag to reorder): its row stays live wherever it is,
+  nothing again. Fixed-pitch lists use `sync` in O(1); variable-height lists use `sync_variable`
+  over a delta-coded `f64` Fenwick tree (O(log N) prefix sums, updates, and binary-lifting row
+  lookup) with scroll-anchor compensation when overscan rows above the viewport top change height.
+  A place can be carried (a drag to reorder): its row stays live wherever it is,
   and the rows between it and where it would land give way, easing over 0.25 s on WinUI's
   fast-out curve (`GIVE_WAY`).
 - An image drawn through an app's own shader program is an image effect (§4); a `.nui` `Custom` element is a plain box hosting one.
@@ -98,11 +102,11 @@ Pacing: a flip-model swap chain with `SetMaximumFrameLatency(1)`, where the host
 
 The primitives are a closed set:
 
-- `Quad` (rounded rect, border), `Shadow` (erf box shadow, with corner radius and optional cutout `cut`), `Glyph` (A8 atlas), `GlyphXf` (an A8 glyph through an affine map, bilinear, with a karaoke edge), `Layer` (with fade).
+- `Quad` (rounded rect, border), `Shadow` (exact-mass 4-point Gauss–Legendre erf box shadow, with corner radius, blue-noise dithering, and optional cutout `cut`), `Glyph` (A8 atlas with polarity-aware contrast), `GlyphXf` (an A8 coverage glyph or single-tile AA-EDT SDF outline/glow through an affine map, bilinear, with a karaoke edge), `Slug` (band-accelerated quadratic Bézier outline evaluated directly on GPU and CPU with affine transform and karaoke edge), `Layer` (with fade).
 - `Image { rect, image, uv, radius, opacity, hdr }`: RGBA8 premultiplied texture (or half-float HDR rendition when `hdr` is true on an HDR output), bilinear filtering, rounded clip.
 - `Effect { rect, image, effect, params, opacity }`: an image drawn through a program the app registers (`image::effect::register`): a WGSL function added to the shader and compiled when the app is built (`novaui_shaders::build_effect` in its `build.rs`, `effect_shaders!`), and the same function in Rust for the software renderer. The element draws it with `Content::Effect` (one effect, or a pair crossfading); animating it is changing `params`. An app's animated colour field is one: the GPU does the work, the CPU records one primitive.
 - `Content::ImageCrossfade { from, to, mix }`: two `Image` primitives crossfading.
-- `Backdrop { rect, radius, levels, extent, tint, lum, opacity }`: the acrylic material (`material: acrylic`). It reads what is already drawn under it and around it (`extent` px), runs a dual-Kawase blur on it (Bjorge, SIGGRAPH 2015: `levels` 5-tap downsamples and as many 8-tap upsamples, all at 8 bits), pulls the luminance toward `lum`, lays `tint` over that, then adds 2 % integer-hash noise, all in gamma space as Windows composes it. The values are WinUI's dark AcrylicInAppFillColorDefault: tint #2C2C2C at 0.15, luminosity at 0.96, blur 30. The element's shadow is drawn after the material and cut out under the plate, so the glass never samples its own shadow. Before the canvas pass, the tree widens every damage rect that touches a material's reach until it holds the whole reach. That way the material always blurs pixels from this frame, drawn earlier in the same draw call. `material: acrylic-flat` is the same colour and opacity with no blur and no noise (`levels` 0, `extent` 0): the pixels under the plate pulled to the luminosity and tinted, for a plate at rest over a backdrop that is already soft, where grain over a large fill would only irritate. A material reads the target it is drawn into: inside a promoted layer (`layer: true` on an ancestor) that is the layer's own surface, empty under it, so the plate comes out solid. Put the material on the layer itself, as a flyout does, or keep the ancestors unpromoted.
+- `Backdrop { rect, radius, levels, extent, tint, lum, opacity }`: the acrylic material (`material: acrylic`). It reads what is already drawn under it and around it (`extent` px), runs a blur chain (`levels` Jimenez 13-tap anti-flicker downsamples and Dual-Kawase 8-tap upsamples, all at 8 bits), pulls the luminance toward `lum`, lays `tint` over that, then adds 2 % Interleaved Gradient Noise (blue-noise spectrum) and triangular dithering, all in gamma space as Windows composes it. The values are WinUI's dark AcrylicInAppFillColorDefault: tint #2C2C2C at 0.15, luminosity at 0.96, blur 30. The element's shadow is drawn after the material and cut out under the plate, so the glass never samples its own shadow. Before the canvas pass, the tree widens every damage rect that touches a material's reach until it holds the whole reach. That way the material always blurs pixels from this frame, drawn earlier in the same draw call. `material: acrylic-flat` is the same colour and opacity with no blur and no noise (`levels` 0, `extent` 0): the pixels under the plate pulled to the luminosity and tinted, for a plate at rest over a backdrop that is already soft, where grain over a large fill would only irritate. A material reads the target it is drawn into: inside a promoted layer (`layer: true` on an ancestor) that is the layer's own surface, empty under it, so the plate comes out solid. Put the material on the layer itself, as a flyout does, or keep the ancestors unpromoted.
 
 Every primitive has the same expression in WGSL (GPU) and in `render::software` (reference); an image effect brings both. The GPU/reference pixel test holds every GPU backend to it within 2/255.
 
@@ -140,15 +144,17 @@ Every primitive has the same expression in WGSL (GPU) and in `render::software` 
   generations), so every size and width a text is laid out at reuses it.
 - Paragraphs are cached by string, size/line metrics, weight, width, line limit and alignment.
   Intrinsic measurement has a bounded, atlas-independent metric cache and shares the
-  line-breaking routine with painting, without generating positioned glyphs. Line breaking is
-  greedy over clusters at UAX #14's opportunities (after spaces, between CJK characters, after
-  hyphens; closing punctuation kept with what it closes); a cluster wider than the line breaks
-  before it. A run cut by a break keeps the glyphs it was shaped with (a break inside a word of a
-  joining script is a line too narrow for the word). Each line's runs are placed in visual order
-  (rule L2); trailing spaces of a broken line are neither counted nor placed. Max lines and an
-  ellipsis are supported, the ellipsis at the end of the line in its paragraph's direction, with
-  left, centre and right alignment (alignment is the element's: a right-to-left paragraph in a
-  left-aligned element starts at the left).
+  line-breaking routine with painting, without generating positioned glyphs. Default line breaking
+  is greedy over clusters at UAX #14's opportunities (after spaces, between CJK characters, after
+  hyphens; closing punctuation kept with what it closes); `Text::layout_balanced` and
+  `Text::measure_balanced` provide optimal balanced wrapping minimizing quadratic raggedness at
+  the minimum line count via monotone-deque convex 1D dynamic programming. A cluster wider than the
+  line breaks before it. A run cut by a break keeps the glyphs it was shaped with (a break inside
+  a word of a joining script is a line too narrow for the word). Each line's runs are placed in
+  visual order (rule L2); trailing spaces of a broken line are neither counted nor placed. Max
+  lines and an ellipsis are supported, the ellipsis at the end of the line in its paragraph's
+  direction, with left, centre and right alignment (alignment is the element's: a right-to-left
+  paragraph in a left-aligned element starts at the left).
 - `Text::carets(s, style)`: where a caret stands before each char of a one-line text, at its
   cluster's leading edge in the cluster's direction (a share of a cluster's width inside one of
   several chars). The text field places its caret, selection and composition by it, moves by
@@ -156,10 +162,15 @@ Every primitive has the same expression in WGSL (GPU) and in `render::software` 
 - Offscreen paint culling uses cached curve extents of the actual faces, including ellipsis and
   outward pixel rounding. Paragraph emission keeps only glyph boxes intersecting the element's
   padded box. String/weight and glyph-extent caches are bounded and atlas-independent.
-- Glyphs are rasterized at physical size into a 2048² A8 atlas cut into 16 pages (bands 128
-  rows tall, each shelf-packed; a taller tile takes whole pages). When it is full the page used
-  longest ago is evicted, preferring pages no element shows: its tiles and the paragraphs using
-  them go, and the elements that showed glyphs from it are painted again in the same frame. A
+- Glyphs below 96 px (and static vector shapes up to 256 px) are rasterized at physical size with
+  unbiased linear coverage into a 2048² A8 atlas cut into 16 pages (bands 128 rows tall, each
+  shelf-packed; a taller tile takes whole pages), with polarity-aware stem contrast applied at
+  blend time. Display text at 96 px and above, scaled units at 48 px and above, and oversized
+  vector paths above 256 px are routed to `SlugAtlas` (a bounded 1024×256 `RGBA32F` curve and band
+  table, allocated lazily on GPU), storing each outline once per face and rendering
+  resolution-independently at any size or affine transform without consuming A8 atlas space. When the A8 atlas is full the page
+  used longest ago is evicted, preferring pages no element shows: its tiles and the paragraphs
+  using them go, and the elements that showed glyphs from it are painted again in the same frame. A
   page used in the current frame is never evicted; only a frame that needs more than the whole
   atlas starts it over and re-records every text (`NOVAUI_TEXT_LOG` reports that).
 - `Ui::font_metrics(size, weight)` gives the first family's measures in dips (ascent, descent,
@@ -223,11 +234,11 @@ Column #face { align: center; gap: 16;
   punctuation kept with what it closes), chars are every non-space char; a span cut into several
   units shares its time by its chars (spaces take none). `u-translate: x, y` (dips), `u-scale`
   (`s` or `sx, sy`) and `u-rotate` (degrees clockwise), both about the unit's centre,
-  `u-opacity`, `u-fg`, `u-glow: radius, colour[, strength]` (a halo under the unit: its
-  glyphs blurred once per whole-px radius and kept in the atlas, drawn under every glyph of the
-  text; animate its strength, not its radius) and `u-outline: width, colour[, strength]` (a crisp
-  border: the glyphs grown by the width in whole px, anti-aliased, kept and drawn like the glow,
-  over it) are expressions evaluated once per unit,
+  `u-opacity`, `u-fg`, `u-glow: radius, colour[, strength]` (a soft Gaussian halo under the unit)
+  and `u-outline: width, colour[, strength]` (a crisp anti-aliased Euclidean border drawn over the
+  glow), both decoded smoothly at continuous radii from a single cached AA-EDT unsigned distance
+  field tile per glyph (bucketed by max padding so animating radius allocates no extra atlas tiles),
+  are expressions evaluated once per unit,
   reading `unit.i unit.n unit.t0 unit.t1 unit.dur unit.age unit.p unit.hash unit.start unit.end`
   (`p`: <0 waiting, 0..1 sung, >1 passed; `hash`: a stable 0..1 from the index; `start`, `end`:
   the whole text's) and the bindings. Pure helpers for

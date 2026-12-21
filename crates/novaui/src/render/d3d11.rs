@@ -12,7 +12,7 @@
 mod timing;
 
 use crate::geom::*;
-use crate::render::batch::{self as gpu, Batch, Inst, Tex as TexRef, INST_SIZE};
+use crate::render::batch::{self as gpu, Batch, DepthMode, Inst, Tex as TexRef, INST_SIZE};
 use crate::render::primitive::*;
 use std::collections::HashMap;
 use windows::core::{Interface, PCSTR};
@@ -94,13 +94,24 @@ pub struct D3d11 {
     effects: usize,
     layout: ID3D11InputLayout,
     blend_over: ID3D11BlendState,
+    ds_off: ID3D11DepthStencilState,
+    ds_write: ID3D11DepthStencilState,
+    ds_test: ID3D11DepthStencilState,
     raster: ID3D11RasterizerState,
+    samp_lin: ID3D11SamplerState,
     cb: ID3D11Buffer,
     vb: ID3D11Buffer,
     vb_cap: usize,
+    vb_used: usize,
     atlas: Tex,
+    /// Lazily allocated 1024×256 `RGBA32F` Slug curve/band table (allocated on first `upload_slug`).
+    slug: Option<Tex>,
     canvas: Tex,
     layers: HashMap<u32, Tex>,
+    /// Depth buffers (`D16_UNORM`) keyed by exact physical `(w, h)` to match the bound RTV
+    /// (D3D11 requires equal RTV/DSV dimensions); created lazily on depth-enabled draws and
+    /// cleared in `trim`.
+    depths: HashMap<(i32, i32), (ID3D11Texture2D, ID3D11DepthStencilView)>,
     images: HashMap<u32, Tex>,
     /// Images' HDR renditions (half floats), made on an HDR output for images with a gain map.
     hdr_images: HashMap<u32, Tex>,
@@ -116,6 +127,9 @@ pub struct D3d11 {
     blur: Vec<Tex>,
     insts: Vec<Inst>,
     batches: Vec<Batch>,
+    present_damage: Damage,
+    present_rects: Vec<RECT>,
+    present_insts: Vec<Inst>,
     swap: Option<IDXGISwapChain1>,
     /// The swap chain's buffer size: the window's client size for a window swap chain; at least
     /// that for a composition one (`composition_size`).
@@ -272,7 +286,51 @@ fn viewport(w: i32, h: i32) -> D3D11_VIEWPORT {
     D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }
 }
 
+/// Rewrites naga's D3D12 sampler-heap indirection into direct Shader Model 5.0 sampler register
+/// bindings (`SamplerState <name> : register(s<n>);`) for `D3DCompile`. Returns `Cow::Borrowed`
+/// when the HLSL already uses direct bindings.
+fn lower_samplers_sm50(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains("nagaSamplerHeap") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("SamplerState nagaSamplerHeap[")
+            || trimmed.starts_with("SamplerComparisonState nagaComparisonSamplerHeap[")
+            || (trimmed.starts_with("StructuredBuffer<uint> nagaGroup") && trimmed.contains("SamplerIndexArray"))
+        {
+            continue;
+        }
+        let direct = trimmed
+            .strip_prefix("static const SamplerState ")
+            .map(|r| ("SamplerState", r))
+            .or_else(|| {
+                trimmed.strip_prefix("static const SamplerComparisonState ").map(|r| ("SamplerComparisonState", r))
+            })
+            .and_then(|(ty, rest)| {
+                let (name, rhs) = rest.split_once(" = ")?;
+                let (_, after) = rhs.split_once("SamplerIndexArray[")?;
+                let reg = after.strip_suffix("]];")?.trim().trim_end_matches('u');
+                Some((ty, name.trim(), reg))
+            });
+        if let Some((ty, name, reg)) = direct {
+            out.push_str(ty);
+            out.push(' ');
+            out.push_str(name);
+            out.push_str(" : register(s");
+            out.push_str(reg);
+            out.push_str(");\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn compile(src: &str, entry: &str, target: &str) -> windows::core::Result<Vec<u8>> {
+    let src = lower_samplers_sm50(src);
     let entry_c = format!("{entry}\0");
     let target_c = format!("{target}\0");
     let mut code = None;
@@ -324,7 +382,8 @@ static PROGRAMS: std::sync::OnceLock<Result<Programs, String>> = std::sync::Once
 /// compiles waits for it.
 fn programs() -> windows::core::Result<&'static Programs> {
     let made = PROGRAMS.get_or_init(|| {
-        let src = gpu::HLSL;
+        let lowered = lower_samplers_sm50(gpu::HLSL);
+        let src: &str = &lowered;
         let entries: Vec<(&str, &str)> = std::iter::once(("vs", "vs_5_0"))
             .chain(gpu::FS.iter().map(|e| (*e, "ps_5_0")))
             .chain(std::iter::once(("fs_present", "ps_5_0")))
@@ -438,6 +497,21 @@ impl D3d11 {
             };
             let mut blend_over = None;
             dev.CreateBlendState(&bd, Some(&mut blend_over))?;
+            let make_ds = |enable: bool, write: D3D11_DEPTH_WRITE_MASK, func: D3D11_COMPARISON_FUNC| {
+                let dsd = D3D11_DEPTH_STENCIL_DESC {
+                    DepthEnable: enable.into(),
+                    DepthWriteMask: write,
+                    DepthFunc: func,
+                    StencilEnable: false.into(),
+                    ..Default::default()
+                };
+                let mut out = None;
+                dev.CreateDepthStencilState(&dsd, Some(&mut out))?;
+                made(out)
+            };
+            let ds_off = make_ds(false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_ALWAYS)?;
+            let ds_write = make_ds(true, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS)?;
+            let ds_test = make_ds(true, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_LESS)?;
             let rd = D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: D3D11_CULL_NONE,
@@ -446,6 +520,18 @@ impl D3d11 {
             };
             let mut raster = None;
             dev.CreateRasterizerState(&rd, Some(&mut raster))?;
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut samp_lin = None;
+            dev.CreateSamplerState(&sd, Some(&mut samp_lin))?;
             let cbd = D3D11_BUFFER_DESC {
                 ByteWidth: 16,
                 Usage: D3D11_USAGE_DEFAULT,
@@ -456,7 +542,7 @@ impl D3d11 {
             dev.CreateBuffer(&cbd, None, Some(&mut cb))?;
             let atlas = Self::tex(&dev, ATLAS, ATLAS, DXGI_FORMAT_R8_UNORM, false, None)?;
             let canvas = Self::tex(&dev, gpu::bucket(w), gpu::bucket(h), DXGI_FORMAT_R8G8B8A8_UNORM, true, None)?;
-            let vb_cap = 4096;
+            let vb_cap = 16384;
             let vb = Self::vbuf(&dev, vb_cap)?;
             Ok(D3d11 {
                 dev,
@@ -466,13 +552,20 @@ impl D3d11 {
                 effects: 0,
                 layout: made(layout)?,
                 blend_over: made(blend_over)?,
+                ds_off,
+                ds_write,
+                ds_test,
                 raster: made(raster)?,
+                samp_lin: made(samp_lin)?,
                 cb: made(cb)?,
                 vb,
                 vb_cap,
+                vb_used: 0,
                 atlas,
+                slug: None,
                 canvas,
                 layers: HashMap::new(),
+                depths: HashMap::new(),
                 images: HashMap::new(),
                 hdr_images: HashMap::new(),
                 hdr: None,
@@ -482,6 +575,9 @@ impl D3d11 {
                 blur: Vec::new(),
                 insts: Vec::new(),
                 batches: Vec::new(),
+                present_damage: Damage::default(),
+                present_rects: Vec::new(),
+                present_insts: Vec::new(),
                 swap: None,
                 comp: None,
                 unshown: false,
@@ -505,8 +601,10 @@ impl D3d11 {
     }
 
     fn vbuf(dev: &ID3D11Device, n: usize) -> windows::core::Result<ID3D11Buffer> {
+        let bytes = u32::try_from(n.saturating_mul(INST_SIZE))
+            .map_err(|_| failed(format!("instance buffer too large: {n}")))?;
         let d = D3D11_BUFFER_DESC {
-            ByteWidth: (n * INST_SIZE) as u32,
+            ByteWidth: bytes,
             Usage: D3D11_USAGE_DYNAMIC,
             BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
             CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -573,6 +671,48 @@ impl D3d11 {
         Self::tex(&self.dev, gpu::bucket(w), gpu::bucket(h), self.fmt, true, None)
     }
 
+    /// Returns a `D16_UNORM` depth-stencil view of exact physical size `(w, h)`, creating and
+    /// caching it lazily on first use.
+    fn depth_view(&mut self, w: i32, h: i32) -> Option<ID3D11DepthStencilView> {
+        if let Some((_, dsv)) = self.depths.get(&(w, h)) {
+            return Some(dsv.clone());
+        }
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: w.max(1) as u32,
+            Height: h.max(1) as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_D16_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: `d` and the out-parameters are live locals on this thread; `self.dev` is our
+        // device and owns the created texture and view.
+        unsafe {
+            let mut tex = None;
+            self.dev.CreateTexture2D(&d, None, Some(&mut tex)).ok()?;
+            let tex = made(tex).ok()?;
+            let mut dsv = None;
+            self.dev.CreateDepthStencilView(&tex, None, Some(&mut dsv)).ok()?;
+            let dsv = made(dsv).ok()?;
+            self.depths.insert((w, h), (tex, dsv.clone()));
+            Some(dsv)
+        }
+    }
+
+    /// Drops cached depth buffers whose dimensions no longer match the canvas or any live layer.
+    fn prune_depths(&mut self) {
+        let prev = self.depths.len();
+        let (cw, ch) = (self.canvas.w, self.canvas.h);
+        let layers = &self.layers;
+        self.depths.retain(|&(dw, dh), _| (dw == cw && dh == ch) || layers.values().any(|l| l.w == dw && l.h == dh));
+        if self.depths.len() < prev {
+            self.released = true;
+        }
+    }
+
     /// The swap chain's buffers in the format and colour space the output takes: half floats in
     /// scRGB on an HDR output, else RGBA8 sRGB. `false` when the swap chain cannot show that
     /// colour space.
@@ -626,21 +766,23 @@ impl D3d11 {
     /// The HDR present: each rectangle drawn from the canvas into the back buffer by
     /// `fs_present` (decoded, scaled by `white`, SDR white over 80 nits) instead of copied.
     fn present_hdr(&mut self, bb: &ID3D11Texture2D, rects: &[Rect], white: f32) {
-        let insts: Vec<Inst> = rects
-            .iter()
-            .map(|r| Inst {
-                dst: [r.x as f32, r.y as f32, r.w as f32, r.h as f32],
-                c0: [white, 0.0, 0.0, 0.0],
-                ..Default::default()
-            })
-            .collect();
-        if insts.is_empty() || !self.upload(&insts) {
+        let mut insts = std::mem::take(&mut self.present_insts);
+        insts.clear();
+        insts.extend(rects.iter().filter(|r| !r.is_empty()).map(|r| Inst {
+            dst: [r.x as f32, r.y as f32, r.w as f32, r.h as f32],
+            c0: [white, 0.0, 0.0, 0.0],
+            ..Default::default()
+        }));
+        let count = insts.len() as u32;
+        let start = if count == 0 { None } else { self.upload_ring(&insts) };
+        self.present_insts = insts;
+        let Some(start) = start else {
             return;
-        }
+        };
         let (bw, bh) = self.swap_wh;
         // SAFETY: the immediate context through `&mut self` on this thread; the view is made of
         // the swap chain's current back buffer and released before the present; `g` is the
-        // constant buffer's 16 bytes; the instances were just uploaded.
+        // constant buffer's 16 bytes; `count` instances were just uploaded at `start`.
         unsafe {
             let mut rtv = None;
             if let Err(e) = self.dev.CreateRenderTargetView(bb, None, Some(&mut rtv)) {
@@ -655,16 +797,17 @@ impl D3d11 {
             ctx.RSSetViewports(Some(&[viewport(bw, bh)]));
             ctx.RSSetScissorRects(Some(&[RECT { left: 0, top: 0, right: bw, bottom: bh }]));
             self.bind_quads(&ctx);
+            ctx.OMSetDepthStencilState(&self.ds_off, 0);
             ctx.OMSetBlendState(None, None, 0xffff_ffff);
             ctx.PSSetShader(&self.present_ps, None);
             ctx.PSSetShaderResources(1, Some(&[Some(self.atlas.srv.clone()), Some(self.canvas.srv.clone()), None]));
-            ctx.DrawInstanced(4, insts.len() as u32, 0, 0);
+            ctx.DrawInstanced(4, count, 0, start);
             ctx.PSSetShaderResources(1, Some(&[None, None, None]));
             ctx.OMSetRenderTargets(None, None);
         }
     }
     /// Binds the instanced-quad pipeline every draw uses: rasterizer, topology, input layout,
-    /// the instance buffer, the vertex shader and the constants.
+    /// the instance buffer, the vertex shader, the constants, and the linear sampler.
     ///
     /// # Safety
     /// `ctx` is the immediate context, used only through `&mut self` on this thread.
@@ -680,6 +823,7 @@ impl D3d11 {
             ctx.VSSetShader(&self.vs, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            ctx.PSSetSamplers(4, Some(&[Some(self.samp_lin.clone())]));
         }
     }
 
@@ -876,16 +1020,27 @@ impl D3d11 {
         }
     }
 
-    /// Blurs the target under one Backdrop instance and draws the material over it. Leaves the
-    /// pipeline as `draw` set it (target, viewport, scissor, the instance buffer).
-    fn backdrop(&mut self, target: Target, tw: i32, th: i32, clip: Rect, i: &Inst, all: &[Inst]) {
+    /// Blurs the target under one Backdrop instance and draws the material over it. Appends its
+    /// pass and material instances to the persistent instance ring (`NO_OVERWRITE`) so `draw`'s
+    /// already-uploaded instances stay intact; leaves the pipeline as `draw` set it.
+    fn backdrop(
+        &mut self,
+        target: Target,
+        tw: i32,
+        th: i32,
+        clip: Rect,
+        i: &Inst,
+        dsv: Option<&ID3D11DepthStencilView>,
+    ) {
         let (rect, levels, extent) = gpu::backdrop_of(i);
         let region = backdrop_region(rect, extent, clip.intersect(&Rect::new(0, 0, tw, th)));
         if region.is_empty() {
             return;
         }
         let Some((src, rtv_target)) = self.target_tex(target).map(|t| (t.tex.clone(), t.rtv.clone())) else { return };
-        let sizes = kawase_sizes(region.w, region.h, levels);
+        let levels = levels.min(6);
+        let (sizes_arr, sizes_len) = kawase_sizes(region.w, region.h, levels);
+        let sizes = &sizes_arr[..sizes_len];
         // Grow the chain to fit.
         for (k, &(w, h)) in sizes.iter().enumerate() {
             // Same reuse rule as the canvas: a chain grown for a large window is let go when the
@@ -916,20 +1071,22 @@ impl D3d11 {
         for (from, to, up) in kawase_passes(levels) {
             let (w, h) = sizes[to];
             let kind = if up { gpu::K_UP } else { gpu::K_DOWN };
-            self.draw_one(&gpu::kawase_pass(&sizes, from, to), to, w, h, kind, from);
+            self.draw_one(&gpu::kawase_pass(sizes, from, to), to, w, h, kind, from);
         }
         // Back to the target; the material reads level 0 at (p - region origin).
         let g = [tw as f32, th as f32, region.x as f32, region.y as f32];
-        // SAFETY: the immediate context as above; `g` is the constant buffer's 16 bytes.
+        // SAFETY: the immediate context as above; `g` is the constant buffer's 16 bytes; `dsv`,
+        // when present, matches `(tw, th)` (created for this target by `draw`).
         unsafe {
             ctx.PSSetShaderResources(1, Some(&[None, None, None]));
-            ctx.OMSetRenderTargets(Some(&[rtv_target]), None);
+            ctx.OMSetRenderTargets(Some(&[rtv_target]), dsv);
+            ctx.OMSetDepthStencilState(&self.ds_off, 0);
             ctx.RSSetViewports(Some(&[viewport(tw, th)]));
             ctx.RSSetScissorRects(Some(&[rect_of(clip)]));
             ctx.UpdateSubresource(&self.cb, 0, None, g.as_ptr() as _, 0, 0);
         }
-        if self.upload(std::slice::from_ref(i)) {
-            // SAFETY: the immediate context as above; one instance was just uploaded.
+        if let Some(start) = self.upload_ring(std::slice::from_ref(i)) {
+            // SAFETY: the immediate context as above; one instance was just uploaded at `start`.
             unsafe {
                 ctx.OMSetBlendState(&self.blend_over, None, 0xffff_ffff);
                 ctx.PSSetShader(self.builtin(gpu::K_BACKDROP), None);
@@ -937,17 +1094,16 @@ impl D3d11 {
                     1,
                     Some(&[Some(self.atlas.srv.clone()), Some(self.blur[0].srv.clone()), None]),
                 );
-                ctx.DrawInstanced(4, 1, 0, 0);
+                ctx.DrawInstanced(4, 1, 0, start);
             }
         }
-        // Restore `draw`'s state: its constants and its instances.
+        // Restore `draw`'s constants; its instances remain live in the ring buffer.
         let g = [tw as f32, th as f32, 0.0, 0.0];
         // SAFETY: the immediate context as above; `g` is the constant buffer's 16 bytes.
         unsafe {
             ctx.PSSetShaderResources(1, Some(&[None, None, None]));
             ctx.UpdateSubresource(&self.cb, 0, None, g.as_ptr() as _, 0, 0);
         }
-        self.upload(all);
     }
 
     /// Draws one instance into blur level `to` (viewport w×h) reading level `from`.
@@ -959,48 +1115,70 @@ impl D3d11 {
         unsafe {
             ctx.PSSetShaderResources(1, Some(&[None, None, None]));
             ctx.OMSetRenderTargets(Some(&[self.blur[to].rtv.clone()]), None);
+            ctx.OMSetDepthStencilState(&self.ds_off, 0);
             ctx.UpdateSubresource(&self.cb, 0, None, g.as_ptr() as _, 0, 0);
             ctx.RSSetViewports(Some(&[viewport(w, h)]));
             ctx.RSSetScissorRects(Some(&[RECT { left: 0, top: 0, right: w, bottom: h }]));
         }
-        if !self.upload(std::slice::from_ref(inst)) {
+        let Some(start) = self.upload_ring(std::slice::from_ref(inst)) else {
             return;
-        }
-        // SAFETY: the immediate context as above; one instance was just uploaded.
+        };
+        // SAFETY: the immediate context as above; one instance was just uploaded at `start`.
         unsafe {
             ctx.OMSetBlendState(gpu::blends(kind).then_some(&self.blend_over), None, 0xffff_ffff);
             ctx.PSSetShader(self.builtin(kind), None);
             ctx.PSSetShaderResources(1, Some(&[Some(self.atlas.srv.clone()), Some(self.blur[from].srv.clone()), None]));
-            ctx.DrawInstanced(4, 1, 0, 0);
+            ctx.DrawInstanced(4, 1, 0, start);
         }
     }
 
-    /// Writes `insts` to the instance buffer, growing it (and binding the new one) first when
-    /// they do not fit. `false` when they could not be written: none of them may be drawn.
-    fn upload(&mut self, insts: &[Inst]) -> bool {
-        if insts.len() > self.vb_cap {
-            let cap = insts.len().next_power_of_two();
+    /// Ensures the instance ring buffer has room for `count` contiguous instances without wrapping
+    /// mid-draw: grows the buffer if `count > vb_cap`, or resets the cursor to 0 (causing the next
+    /// `upload_ring` to `WRITE_DISCARD`) if the tail cannot fit `count`.
+    fn reserve_ring(&mut self, count: usize) -> bool {
+        if count > self.vb_cap {
+            let cap = count.next_power_of_two().max(16384);
             let Ok(vb) = Self::vbuf(&self.dev, cap) else { return false };
             self.vb = vb;
             self.vb_cap = cap;
+            self.vb_used = 0;
             let stride = INST_SIZE as u32;
             let offset = 0u32;
             // SAFETY: the immediate context, used only through `&mut self` on this thread;
             // stride and offset are live locals.
             unsafe { self.ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vb.clone())), Some(&stride), Some(&offset)) };
-        }
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: the buffer holds `vb_cap` >= `insts.len()` instances (`vb_cap` is set only
-        // together with the buffer that has it); the mapping is written, then unmapped, while
-        // no draw reads it.
-        unsafe {
-            if self.ctx.Map(&self.vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).is_err() {
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(insts.as_ptr() as *const u8, m.pData as *mut u8, insts.len() * INST_SIZE);
-            self.ctx.Unmap(&self.vb, 0);
+        } else if count > self.vb_cap.saturating_sub(self.vb_used) {
+            self.vb_used = 0;
         }
         true
+    }
+
+    /// Appends `insts` to the persistent instance ring buffer and returns the
+    /// `StartInstanceLocation` offset where they were written. Uses `WRITE_DISCARD` only when
+    /// starting at offset 0 and `WRITE_NO_OVERWRITE` for every subsequent append in the cycle.
+    fn upload_ring(&mut self, insts: &[Inst]) -> Option<u32> {
+        if insts.is_empty() {
+            return Some(self.vb_used as u32);
+        }
+        if !self.reserve_ring(insts.len()) {
+            return None;
+        }
+        let first = self.vb_used;
+        let map = if first == 0 { D3D11_MAP_WRITE_DISCARD } else { D3D11_MAP_WRITE_NO_OVERWRITE };
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `reserve_ring` ensured `first + insts.len() <= self.vb_cap` and `self.vb` holds
+        // `vb_cap * INST_SIZE` bytes; when `first > 0`, `WRITE_NO_OVERWRITE` writes strictly past
+        // all previously drawn instances in this ring cycle; the buffer is unmapped before draw.
+        unsafe {
+            if self.ctx.Map(&self.vb, 0, map, 0, Some(&mut m)).is_err() {
+                return None;
+            }
+            let dst = (m.pData as *mut u8).add(first * INST_SIZE);
+            std::ptr::copy_nonoverlapping(insts.as_ptr() as *const u8, dst, insts.len() * INST_SIZE);
+            self.ctx.Unmap(&self.vb, 0);
+        }
+        self.vb_used = first + insts.len();
+        Some(first as u32)
     }
 
     /// A built-in program's shader: `new` fails unless every one of them compiled.
@@ -1027,6 +1205,7 @@ impl Backend for D3d11 {
             if let Ok(t) = self.acquire_target(w, h) {
                 let old = std::mem::replace(&mut self.canvas, t);
                 self.retire_target(old);
+                self.prune_depths();
             }
         }
         self.cw = w;
@@ -1056,6 +1235,41 @@ impl Backend for D3d11 {
             self.ctx.UpdateSubresource(&self.atlas.tex, 0, Some(&b), p as _, aw as u32, 0);
         }
     }
+    fn upload_slug(&mut self, y0: i32, y1: i32, data: &[[f32; 4]], width: i32) {
+        use crate::render::slug::{SLUG_TEX_H, SLUG_TEX_W};
+        if width != SLUG_TEX_W || y0 < 0 || y1 <= y0 || y1 > SLUG_TEX_H {
+            return;
+        }
+        let start = (y0 as usize).saturating_mul(SLUG_TEX_W as usize);
+        let end = (y1 as usize).saturating_mul(SLUG_TEX_W as usize);
+        if end > data.len() {
+            return;
+        }
+        if self.slug.is_none() {
+            let zero = vec![0u8; crate::render::slug::SLUG_CAP * 16];
+            let Ok(t) = Self::tex(
+                &self.dev,
+                SLUG_TEX_W,
+                SLUG_TEX_H,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                false,
+                Some((&zero, (SLUG_TEX_W * 16) as u32)),
+            ) else {
+                return;
+            };
+            self.slug = Some(t);
+        }
+        let Some(slug) = &self.slug else { return };
+        let b = D3D11_BOX { left: 0, top: y0 as u32, front: 0, right: SLUG_TEX_W as u32, bottom: y1 as u32, back: 1 };
+        // SAFETY: `y0..y1` lies within `[0, SLUG_TEX_H]` and `data[start..end]` holds
+        // `(y1 - y0) * SLUG_TEX_W` `[f32; 4]` texels (16 bytes each), checked above; the
+        // immediate context is accessed through `&mut self` on this thread and copies before
+        // returning.
+        unsafe {
+            let ptr = data[start..].as_ptr() as *const std::ffi::c_void;
+            self.ctx.UpdateSubresource(&slug.tex, 0, Some(&b), ptr, (SLUG_TEX_W * 16) as u32, 0);
+        }
+    }
     fn layer_alloc(&mut self, id: u32, w: i32, h: i32) {
         if self.layers.get(&id).is_some_and(|t| fits(t, w, h)) {
             return;
@@ -1065,12 +1279,14 @@ impl Backend for D3d11 {
         if let Ok(t) = self.acquire_target(w, h) {
             if let Some(old) = self.layers.insert(id, t) {
                 self.retire_target(old);
+                self.prune_depths();
             }
         }
     }
     fn layer_free(&mut self, id: u32) {
         if let Some(old) = self.layers.remove(&id) {
             self.retire_target(old);
+            self.prune_depths();
         }
     }
     fn image_upload(&mut self, id: u32, w: i32, h: i32, rgba: &[u8]) {
@@ -1168,6 +1384,7 @@ impl Backend for D3d11 {
             for t in std::mem::take(&mut self.blur) {
                 self.retire_target(t);
             }
+            self.prune_depths();
         }
         self.hdr = hdr;
         // Renditions are made for one headroom: the tree uploads every image again.
@@ -1190,6 +1407,8 @@ impl Backend for D3d11 {
         }
     }
     fn trim(&mut self) {
+        // Release cached depth buffers before trimming driver pools so idle memory shrinks back.
+        self.depths.clear();
         // Released render targets stay in the driver's pools until it is told to let them go:
         // after a resize that ends smaller, the memory of the larger size is otherwise kept.
         self.release_pools();
@@ -1242,44 +1461,112 @@ impl Backend for D3d11 {
         let clear = target.clear(clear);
         let mut insts = std::mem::take(&mut self.insts);
         let mut batches = std::mem::take(&mut self.batches);
-        gpu::encode(clear, clip, off, draws, &mut insts, &mut batches);
-        if !self.upload(&insts) {
+        gpu::encode(clear, clip, off, draws, true, &mut insts, &mut batches);
+        let want_depth = batches.iter().any(|b| b.depth != DepthMode::Off);
+        let dsv = if want_depth {
+            match self.depth_view(tw, th) {
+                Some(d) => Some(d),
+                None => {
+                    // Depth allocation failed: re-encode in pure painter's order so no
+                    // front-to-back opaque pass executes without a depth buffer.
+                    gpu::encode(clear, clip, off, draws, false, &mut insts, &mut batches);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let backdrop_extra: usize = batches
+            .iter()
+            .filter(|b| b.kind == gpu::K_BACKDROP)
+            .map(|b| {
+                let (_, levels, _) = gpu::backdrop_of(&insts[b.first as usize]);
+                2 * usize::from(levels) + 1
+            })
+            .sum();
+        let total_needed = insts.len().saturating_add(backdrop_extra);
+        let base = if self.reserve_ring(total_needed) { self.upload_ring(&insts) } else { None };
+        let Some(base) = base else {
             self.insts = insts;
             self.batches = batches;
             return;
-        }
-        // SAFETY: the immediate context, used only through `&mut self` on this thread; the
-        // instance buffer holds `insts` (uploaded above) and every batch indexes into them;
-        // `size` is the constant buffer's 16 bytes.
+        };
+        // SAFETY: the immediate context, used only through `&mut self` on this thread;
+        // `reserve_ring(total_needed)` guaranteed `insts` (at `base`) and every backdrop's extra
+        // instances fit without wrapping or discarding mid-draw; `dsv`, when present, matches
+        // `(tw, th)` exactly; `size` is the constant buffer's 16 bytes.
         unsafe {
             let size = [tw as f32, th as f32, 0.0, 0.0];
             self.ctx.UpdateSubresource(&self.cb, 0, None, size.as_ptr() as _, 0, 0);
             let ctx = self.ctx.clone();
             ctx.PSSetShaderResources(1, Some(&[None, None, None]));
             let rtv = tt_rtv.clone();
-            ctx.OMSetRenderTargets(Some(&[rtv]), None);
+            ctx.OMSetRenderTargets(Some(&[rtv]), dsv.as_ref());
             ctx.RSSetViewports(Some(&[viewport(tw, th)]));
             ctx.RSSetScissorRects(Some(&[rect_of(clip)]));
             self.bind_quads(&ctx);
+            let has_slug = batches.iter().any(|b| b.kind == gpu::K_SLUG);
+            if has_slug {
+                if let Some(slug) = &self.slug {
+                    ctx.PSSetShaderResources(5, Some(&[Some(slug.srv.clone())]));
+                }
+            }
+            let mut cur_depth: Option<DepthMode> = None;
+            let mut cur_blend: Option<bool> = None;
+            let mut cur_kind: Option<u8> = None;
+            let mut cur_tex: Option<(TexRef, TexRef)> = None;
             for b in &batches {
                 if b.kind == gpu::K_BACKDROP {
                     let i = insts[b.first as usize];
-                    self.backdrop(target, tw, th, clip, &i, &insts);
-
+                    self.backdrop(target, tw, th, clip, &i, dsv.as_ref());
+                    cur_depth = None;
+                    cur_blend = None;
+                    cur_kind = None;
+                    cur_tex = None;
                     continue;
                 }
-                let blend = gpu::blends(b.kind).then_some(&self.blend_over);
+                if b.kind == gpu::K_SLUG && self.slug.is_none() {
+                    continue;
+                }
+                if b.clear_depth {
+                    if let Some(d) = &dsv {
+                        ctx.ClearDepthStencilView(d, D3D11_CLEAR_DEPTH.0, 1.0, 0);
+                    }
+                }
                 let Some(ps) = self.ps[b.kind as usize].as_ref() else { continue };
                 let (a, bb) = (self.srv(b.tex.0), self.srv(b.tex.1));
                 if !gpu::drawable(b.tex, |t| self.srv(t).is_some()) {
                     continue;
                 }
-                ctx.OMSetBlendState(blend, None, 0xffff_ffff);
-                ctx.PSSetShader(ps, None);
-                ctx.PSSetShaderResources(1, Some(&[Some(self.atlas.srv.clone()), a, bb]));
-                ctx.DrawInstanced(4, b.count, 0, b.first);
+                let dm = if dsv.is_some() { b.depth } else { DepthMode::Off };
+                if cur_depth != Some(dm) {
+                    let ds = match dm {
+                        DepthMode::Off => &self.ds_off,
+                        DepthMode::Write => &self.ds_write,
+                        DepthMode::Test => &self.ds_test,
+                    };
+                    ctx.OMSetDepthStencilState(ds, 0);
+                    cur_depth = Some(dm);
+                }
+                let blend = gpu::blends(b.kind);
+                if cur_blend != Some(blend) {
+                    ctx.OMSetBlendState(blend.then_some(&self.blend_over), None, 0xffff_ffff);
+                    cur_blend = Some(blend);
+                }
+                if cur_kind != Some(b.kind) {
+                    ctx.PSSetShader(ps, None);
+                    cur_kind = Some(b.kind);
+                }
+                if cur_tex != Some(b.tex) {
+                    ctx.PSSetShaderResources(1, Some(&[Some(self.atlas.srv.clone()), a, bb]));
+                    cur_tex = Some(b.tex);
+                }
+                ctx.DrawInstanced(4, b.count, 0, base + b.first);
             }
             ctx.PSSetShaderResources(1, Some(&[None, None, None]));
+            if has_slug && self.slug.is_some() {
+                ctx.PSSetShaderResources(5, Some(&[None]));
+            }
             ctx.OMSetRenderTargets(None, None);
         }
         self.insts = insts;
@@ -1294,7 +1581,8 @@ impl Backend for D3d11 {
         };
         // SAFETY: our swap chain and immediate context through `&mut self`, on this thread; each
         // copy box lies inside both the canvas and the back buffer (damage is clipped to the
-        // window); `dd` outlives Present1, which reads `DirtyRectsCount` rectangles from it.
+        // window); `self.present_rects` outlives Present1, which reads `DirtyRectsCount`
+        // rectangles from it.
         unsafe {
             let bb: ID3D11Texture2D = match sc.GetBuffer(0) {
                 Ok(b) => b,
@@ -1304,38 +1592,57 @@ impl Backend for D3d11 {
                 }
             };
             let full = [Rect::new(0, 0, self.cw, self.ch)];
-            let mut both = Damage::default();
-            for r in damage.iter().chain(self.prev_damage.iter()) {
-                both.add(*r);
-            }
-            let both = both.take();
             let whole = self.first_present;
-            let rects: &[Rect] = if whole { &full } else { &both };
+            let mut both = std::mem::take(&mut self.present_damage);
+            both.rects.clear();
+            if !whole {
+                for r in damage.iter().chain(self.prev_damage.iter()) {
+                    both.add(*r);
+                }
+            }
+            let rects: &[Rect] = if whole { &full } else { &both.rects };
             if let Some(o) = self.hdr {
                 self.present_hdr(&bb, rects, o.sdr_white / 80.0);
+            } else {
+                for r in rects {
+                    if r.is_empty() {
+                        continue;
+                    }
+                    self.ctx.CopySubresourceRegion(
+                        &bb,
+                        0,
+                        r.x as u32,
+                        r.y as u32,
+                        0,
+                        &self.canvas.tex,
+                        0,
+                        Some(&box_of(*r)),
+                    );
+                }
             }
-            for r in rects.iter().filter(|_| self.hdr.is_none()) {
-                self.ctx.CopySubresourceRegion(
-                    &bb,
-                    0,
-                    r.x as u32,
-                    r.y as u32,
-                    0,
-                    &self.canvas.tex,
-                    0,
-                    Some(&box_of(*r)),
-                );
+            self.present_damage = both;
+            self.present_rects.clear();
+            if !whole {
+                self.present_rects.extend(damage.iter().map(|r| rect_of(*r)));
             }
-            let dd: Vec<RECT> = damage.iter().map(|r| rect_of(*r)).collect();
             let params = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: if whole { 0 } else { dd.len() as u32 },
-                pDirtyRects: dd.as_ptr() as *mut _,
+                DirtyRectsCount: self.present_rects.len() as u32,
+                pDirtyRects: if self.present_rects.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    self.present_rects.as_ptr() as *mut _
+                },
                 ..Default::default()
             };
             // A live move / size presents at once (vsync there held the border back a frame).
             let hr = sc.Present1(if self.immediate { 0 } else { 1 }, DXGI_PRESENT(0), &params);
             self.check(hr.ok());
-            self.prev_damage = if whole { full.to_vec() } else { damage.to_vec() };
+            self.prev_damage.clear();
+            if whole {
+                self.prev_damage.extend_from_slice(&full);
+            } else {
+                self.prev_damage.extend_from_slice(damage);
+            }
             self.first_present = false;
             self.unshown = false;
             if std::mem::take(&mut self.released) {
@@ -1579,5 +1886,182 @@ mod tests {
         // The plain one is the same colour; the asked one is raised past SDR white (read back
         // clamped to it).
         assert!(plain_hdr.abs_diff(plain) <= 1 && asked_hdr == 255, "HDR: {plain_hdr} {asked_hdr}");
+    }
+
+    /// `Prim::Slug` rendered on D3D11 matches the software reference within 2/255 across a hollow
+    /// square ring, a quadratic curved circle, and a rotated karaoke-swept transform, with smooth
+    /// anti-aliased edges and an empty center hole.
+    #[test]
+    fn slug_gpu_matches_software_reference() {
+        use crate::render::slug::{push_cubic_as_quads, QuadCurve, SlugAtlas, SLUG_TEX_W};
+        use crate::render::software::Software;
+
+        let (w, h) = (192, 64);
+        let Ok(mut gpu) = D3d11::new(w, h).or_else(|_| D3d11::warp(w, h)) else {
+            eprintln!("no D3D11 device; skipped");
+            return;
+        };
+        let mut sw = Software::new(w, h);
+
+        let line =
+            |a: [f32; 2], b: [f32; 2]| QuadCurve { p0: a, p1: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])], p2: b };
+        let rect_loop = |x0: f32, y0: f32, x1: f32, y1: f32, cw: bool| -> Vec<QuadCurve> {
+            if cw {
+                vec![
+                    line([x0, y0], [x1, y0]),
+                    line([x1, y0], [x1, y1]),
+                    line([x1, y1], [x0, y1]),
+                    line([x0, y1], [x0, y0]),
+                ]
+            } else {
+                vec![
+                    line([x0, y0], [x0, y1]),
+                    line([x0, y1], [x1, y1]),
+                    line([x1, y1], [x1, y0]),
+                    line([x1, y0], [x0, y0]),
+                ]
+            }
+        };
+
+        let mut atlas = SlugAtlas::new();
+
+        // 1. Hollow square ring (outer CW, inner CCW hole).
+        let mut ring_curves = rect_loop(0.0, 0.0, 100.0, 100.0, true);
+        ring_curves.extend(rect_loop(25.0, 25.0, 75.0, 75.0, false));
+        let ring = atlas.insert_curves(&ring_curves).expect("ring entry");
+
+        // 2. Quadratic curved circle subdivided from four cubic quarter-arcs.
+        let r = 50.0_f32;
+        let k = 0.552_284_8 * r;
+        let mut circle_curves = Vec::new();
+        push_cubic_as_quads([r, 0.0], [r + k, 0.0], [2.0 * r, r - k], [2.0 * r, r], 0.05, 0, &mut circle_curves);
+        push_cubic_as_quads(
+            [2.0 * r, r],
+            [2.0 * r, r + k],
+            [r + k, 2.0 * r],
+            [r, 2.0 * r],
+            0.05,
+            0,
+            &mut circle_curves,
+        );
+        push_cubic_as_quads([r, 2.0 * r], [r - k, 2.0 * r], [0.0, r + k], [0.0, r], 0.05, 0, &mut circle_curves);
+        push_cubic_as_quads([0.0, r], [0.0, r - k], [r - k, 0.0], [r, 0.0], 0.05, 0, &mut circle_curves);
+        let circle = atlas.insert_curves(&circle_curves).expect("circle entry");
+
+        let (y0, y1) = atlas.take_dirty().expect("dirty slug rows");
+        gpu.upload_slug(y0, y1, atlas.data(), SLUG_TEX_W);
+        sw.upload_slug(y0, y1, atlas.data(), SLUG_TEX_W);
+
+        // 3. Rotated + karaoke-swept transform of the hollow ring.
+        let (s, c) = 0.42_f32.sin_cos();
+        let sz = 40.0_f32;
+        let rot_m = [c * sz, s * sz, -s * sz, c * sz];
+        let rot_o = [156.0 - 0.5 * (rot_m[0] + rot_m[2]), 32.0 - 0.5 * (rot_m[1] + rot_m[3])];
+
+        let clip = Rect::new(0, 0, w, h);
+        let bg = [0.08, 0.10, 0.14, 1.0];
+        let draws = [
+            Draw {
+                prim: Prim::Slug {
+                    o: [8.0, 8.0],
+                    m: [48.0, 0.0, 0.0, 48.0],
+                    header: ring.header,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    lit: [1.0, 1.0, 1.0, 1.0],
+                    sweep: 0.0,
+                },
+                clip,
+            },
+            Draw {
+                prim: Prim::Slug {
+                    o: [68.0, 8.0],
+                    m: [48.0, 0.0, 0.0, 48.0],
+                    header: circle.header,
+                    color: [0.25, 0.78, 0.96, 1.0],
+                    lit: [0.25, 0.78, 0.96, 1.0],
+                    sweep: 0.0,
+                },
+                clip,
+            },
+            Draw {
+                prim: Prim::Slug {
+                    o: rot_o,
+                    m: rot_m,
+                    header: ring.header,
+                    color: [0.25, 0.45, 0.95, 1.0],
+                    lit: [1.0, 0.82, 0.15, 1.0],
+                    sweep: 0.55,
+                },
+                clip,
+            },
+        ];
+
+        gpu.draw(Target::Canvas, clip, (0, 0), bg, &draws);
+        sw.draw(Target::Canvas, clip, (0, 0), bg, &draws);
+
+        let gpu_px = gpu.readback();
+        let sw_px = sw.readback();
+        assert_eq!(gpu_px.len(), (w * h) as usize);
+        assert_eq!(gpu_px.len(), sw_px.len());
+
+        let mut max_diff = 0u32;
+        let mut worst = (0, 0, 0u32, 0u32);
+        for (idx, (&g, &s_px)) in gpu_px.iter().zip(&sw_px).enumerate() {
+            for shift in [0, 8, 16, 24] {
+                let d = ((g >> shift) & 255).abs_diff((s_px >> shift) & 255);
+                if d > max_diff {
+                    max_diff = d;
+                    worst = (idx as i32 % w, idx as i32 / w, g, s_px);
+                }
+            }
+        }
+        assert!(
+            max_diff <= 2,
+            "Slug D3D11 vs Software max channel diff {max_diff} at ({}, {}): gpu={:#010x} sw={:#010x}",
+            worst.0,
+            worst.1,
+            worst.2,
+            worst.3
+        );
+
+        // Hollow ring: center hole matches background, frame wall is solid white.
+        let bg_px = gpu_px[0];
+        let hole_px = gpu_px[(32 * w + 32) as usize];
+        let wall_px = gpu_px[(32 * w + 14) as usize];
+        assert_eq!(hole_px, bg_px, "ring center hole must stay empty");
+        assert!(((wall_px >> 16) & 255) >= 250 && ((wall_px >> 8) & 255) >= 250 && (wall_px & 255) >= 250);
+
+        // Curved circle: interior is cyan and perimeter has smooth anti-aliased edge pixels.
+        let circle_center = gpu_px[(32 * w + 92) as usize];
+        assert!((circle_center & 255) >= 240);
+        let bg_b = bg_px & 255;
+        let fg_b = circle_center & 255;
+        let mut aa_edges = 0usize;
+        for y in 7..57 {
+            for x in 67..117 {
+                let b_ch = gpu_px[(y * w + x) as usize] & 255;
+                if b_ch > bg_b + 8 && b_ch + 8 < fg_b {
+                    aa_edges += 1;
+                }
+            }
+        }
+        assert!(aa_edges >= 20, "expected anti-aliased edges on curved circle, found {aa_edges}");
+
+        // Rotated karaoke-swept ring: empty center hole plus both lit (warm) and unlit (cool) ink.
+        assert_eq!(gpu_px[(32 * w + 156) as usize], bg_px, "rotated ring hole must stay empty");
+        let (mut warm, mut cool) = (0usize, 0usize);
+        for y in 0..h {
+            for x in 120..w {
+                let px = gpu_px[(y * w + x) as usize];
+                let r_ch = (px >> 16) & 255;
+                let b_ch = px & 255;
+                if r_ch > b_ch + 80 {
+                    warm += 1;
+                } else if b_ch > r_ch + 80 {
+                    cool += 1;
+                }
+            }
+        }
+        assert!(warm >= 20 && cool >= 20, "expected both lit ({warm}) and unlit ({cool}) karaoke pixels");
     }
 }

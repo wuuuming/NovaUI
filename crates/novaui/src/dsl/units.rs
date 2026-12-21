@@ -226,13 +226,12 @@ impl Program {
     }
 }
 
-/// A stable 0..1 per index.
+/// Golden-ratio Kronecker low-discrepancy sequence (`{(i + 1) * phi^-1}`): equidistributed in
+/// `[0, 1)` without adjacent-index clustering.
 fn hash01(i: u32) -> f32 {
-    let mut x = i.wrapping_add(0x9e37_79b9).wrapping_mul(0x85eb_ca6b);
-    x ^= x >> 13;
-    x = x.wrapping_mul(0xc2b2_ae35);
-    x ^= x >> 16;
-    (x >> 8) as f32 / (1u32 << 24) as f32
+    const PHI_INV_64: u64 = 0x9E37_79B9_7F4A_7C15;
+    let frac = (u64::from(i).wrapping_add(1).wrapping_mul(PHI_INV_64)) >> 40;
+    frac as f32 / (1u32 << 24) as f32
 }
 
 impl Doc {
@@ -359,5 +358,33 @@ impl Doc {
             });
         }
         self.rec.unit_progs = progs;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hash01;
+
+    #[test]
+    fn kronecker_hash_range_separation_and_uniformity() {
+        let mut bins = [0usize; 16];
+        let mut prev: Option<f32> = None;
+        for i in 0..1024u32 {
+            let v = hash01(i);
+            assert!((0.0..1.0).contains(&v), "hash01({i}) = {v} out of [0, 1)");
+            assert_eq!(v.to_bits(), hash01(i).to_bits(), "hash01({i}) must be deterministic");
+            if let Some(p) = prev {
+                let diff = (v - p).abs();
+                assert!(diff >= 0.35, "adjacent indices cluster at i={i}: {p} vs {v} (diff={diff})");
+            }
+            prev = Some(v);
+            let bin = (v * 16.0) as usize;
+            assert!(bin < bins.len());
+            bins[bin] += 1;
+        }
+        for (b, &count) in bins.iter().enumerate() {
+            assert!((60..=68).contains(&count), "bin {b} count {count} deviates from uniform 64");
+        }
+        assert!((0.0..1.0).contains(&hash01(u32::MAX)));
     }
 }

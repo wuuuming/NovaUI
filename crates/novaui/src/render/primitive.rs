@@ -17,6 +17,20 @@ pub mod corner {
     pub const ALL: u8 = TOP | BOTTOM;
 }
 
+/// How a [`Prim::GlyphXf`] interprets its A8 atlas cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GlyphMode {
+    /// Direct A8 linear coverage (normal affine or karaoke-swept glyph).
+    #[default]
+    Coverage,
+    /// Single-tile AA-EDT unsigned distance field (`u = clamp(1 - d / pad, 0, 1)`),
+    /// rendered as a crisp anti-aliased Euclidean outline of continuous `radius` px.
+    Outline { radius: f32, pad: f32 },
+    /// Single-tile AA-EDT unsigned distance field (`u = clamp(1 - d / pad, 0, 1)`),
+    /// rendered as a smooth Gaussian glow of continuous `radius` px.
+    Glow { radius: f32, pad: f32 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Prim {
     /// Rounded rectangle with an optional inner border. `square`: the corners left square, a mask
@@ -34,12 +48,17 @@ pub enum Prim {
     Backdrop { rect: Rect, radius: f32, levels: u8, extent: i32, tint: Color, lum: Color, opacity: f32 },
     /// A8 coverage glyph from the atlas; (x, y) is the top-left target pixel.
     Glyph { x: i32, y: i32, uv: Rect, color: Color },
-    /// A8 coverage glyph from the atlas through an affine map, sampled bilinear (zero outside its
-    /// cell): glyph pixel (u, v), 0..uv.w by 0..uv.h, lands at
+    /// A8 coverage or AA-EDT SDF glyph tile from the atlas through an affine map, sampled
+    /// bilinear (zero outside its cell): glyph pixel (u, v), 0..uv.w by 0..uv.h, lands at
     /// `o + (m[0]·u + m[2]·v, m[1]·u + m[3]·v)`. A moving, scaled or turned text unit
-    /// (`style::Units`); at rest a unit is a `Glyph`. `color` before the karaoke edge, `lit`
-    /// behind it: `sweep` is how far the glyph is sung (`text::glyph_swept`'s `k`).
-    GlyphXf { o: [f32; 2], m: [f32; 4], uv: Rect, color: Color, lit: Color, sweep: f32 },
+    /// (`style::Units`), or a continuous-radius SDF outline/glow (`mode`); at rest an unadorned
+    /// unit is a `Glyph`. `color` before the karaoke edge, `lit` behind it: `sweep` is how far
+    /// the glyph is sung (`text::glyph_swept`'s `k`).
+    GlyphXf { o: [f32; 2], m: [f32; 4], uv: Rect, color: Color, lit: Color, sweep: f32, mode: GlyphMode },
+    /// Band-accelerated quadratic Bézier outline (Lengyel, JCGT 2017) from the backend's curve
+    /// table (`header`): normalized ink-box coordinates `(u, v) in [0, 1]^2` map to screen pixels
+    /// via `o + (m[0]*u + m[2]*v, m[1]*u + m[3]*v)`. Supports affine transforms and karaoke sweep.
+    Slug { o: [f32; 2], m: [f32; 4], header: u32, color: Color, lit: Color, sweep: f32 },
     /// RGBA8 premultiplied image, bilinear, `uv` normalised (u0, v0, u1, v1), rounded clip. With
     /// `hdr`, its HDR rendition where the backend shows HDR (`Backend::set_output`).
     Image { rect: Rect, image: u32, uv: [f32; 4], radius: f32, opacity: f32, hdr: bool },
@@ -73,6 +92,35 @@ impl Prim {
                 let y1 = (o[1] + hi(ys) + 1.0).ceil() as i32;
                 Rect::new(x0, y0, x1 - x0, y1 - y0)
             }
+            Prim::Slug { o, m, .. } => {
+                if !(o[0].is_finite()
+                    && o[1].is_finite()
+                    && m[0].is_finite()
+                    && m[1].is_finite()
+                    && m[2].is_finite()
+                    && m[3].is_finite())
+                {
+                    return Rect::EMPTY;
+                }
+                let xs = [0.0, m[0], m[2], m[0] + m[2]];
+                let ys = [0.0, m[1], m[3], m[1] + m[3]];
+                let lo_x = xs.into_iter().fold(f32::INFINITY, f32::min);
+                let hi_x = xs.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                let lo_y = ys.into_iter().fold(f32::INFINITY, f32::min);
+                let hi_y = ys.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                let min_x = o[0] + lo_x - 1.0;
+                let min_y = o[1] + lo_y - 1.0;
+                let max_x = o[0] + hi_x + 1.0;
+                let max_y = o[1] + hi_y + 1.0;
+                if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+                    return Rect::EMPTY;
+                }
+                let x0 = min_x.floor() as i32;
+                let y0 = min_y.floor() as i32;
+                let x1 = max_x.ceil() as i32;
+                let y1 = max_y.ceil() as i32;
+                Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+            }
             Prim::Layer { dst, .. } => dst,
         }
     }
@@ -94,7 +142,7 @@ impl Prim {
                 *x += dx;
                 *y += dy;
             }
-            Prim::GlyphXf { o, .. } => {
+            Prim::GlyphXf { o, .. } | Prim::Slug { o, .. } => {
                 o[0] += dx as f32;
                 o[1] += dy as f32;
             }
@@ -111,7 +159,7 @@ impl Prim {
                 border_color[3] *= k;
             }
             Prim::Shadow { color, .. } | Prim::Glyph { color, .. } => color[3] *= k,
-            Prim::GlyphXf { color, lit, .. } => {
+            Prim::GlyphXf { color, lit, .. } | Prim::Slug { color, lit, .. } => {
                 color[3] *= k;
                 lit[3] *= k;
             }
@@ -152,22 +200,27 @@ pub fn shadow_sigma(sigma: f32) -> f32 {
     sigma.max(0.5)
 }
 
-/// Logical sizes of the Kawase chain over a `w`×`h` region: level 0 is the region itself.
-pub fn kawase_sizes(w: i32, h: i32, levels: u8) -> Vec<(i32, i32)> {
-    let mut v = vec![(w.max(1), h.max(1))];
-    for _ in 0..levels {
-        let (a, b) = *v.last().expect("the chain starts with level 0");
-        v.push(((a + 1) / 2, (b + 1) / 2));
+/// Logical sizes of the Kawase chain over a `w`×`h` region: level 0 is the region itself,
+/// up to 6 blur levels (7 entries) on the stack without allocating.
+pub fn kawase_sizes(w: i32, h: i32, levels: u8) -> ([(i32, i32); 7], usize) {
+    let n = levels.min(6) as usize;
+    let mut arr = [(0i32, 0i32); 7];
+    let (mut a, mut b) = (w.max(1), h.max(1));
+    for slot in &mut arr[..=n] {
+        *slot = (a, b);
+        a = (a + 1) / 2;
+        b = (b + 1) / 2;
     }
-    v
+    (arr, n + 1)
 }
 
-/// The material's static noise, the same integer hash on every backend (0..=1).
+/// Interleaved Gradient Noise (Jimenez, SIGGRAPH 2014): blue-noise spatial spectrum in
+/// `[0, 1)`, identical across GPU and CPU backends.
 pub fn noise(x: i32, y: i32) -> f32 {
-    let mut h = (x as u32).wrapping_mul(374761393).wrapping_add((y as u32).wrapping_mul(668265263));
-    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
-    h ^= h >> 16;
-    (h & 0xFFFF) as f32 / 65535.0
+    let fx = (x & 1023) as f32;
+    let fy = (y & 1023) as f32;
+    let v = (0.06711056_f32 * fx + 0.00583715_f32 * fy).fract();
+    (52.982918_f32 * v).fract()
 }
 
 pub const NOISE_OPACITY: f32 = 0.02;
@@ -267,6 +320,10 @@ pub trait Backend {
     /// Copies `rect` of the atlas (`atlas_w` pixels a row) to the backend's; after a reset, the
     /// whole atlas.
     fn upload_atlas(&mut self, rect: Rect, atlas: &[u8], atlas_w: i32);
+    /// Uploads dirty rows `y0..y1` of the Slug curve/band table (`RGBA32F`, width `width`).
+    fn upload_slug(&mut self, y0: i32, y1: i32, data: &[[f32; 4]], width: i32) {
+        let _ = (y0, y1, data, width);
+    }
     /// The atlas's side in pixels.
     fn atlas_size(&self) -> i32;
     /// Ensures capacity; contents are invalid afterward. The caller must draw/clear the

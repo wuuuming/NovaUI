@@ -40,11 +40,13 @@ impl Tree {
             self.els[old as usize].children.retain(|&c| c != i);
             let (on, n) = (self.els[old as usize].node, self.els[i as usize].node);
             taffy_ok(self.taffy.remove_child(on, n));
-            self.touched.push(old);
+            self.touch_children(old);
         }
         self.damage_own(i);
         // Positioned afresh where it lands.
         self.els[i as usize].pkey = None;
+        self.els[i as usize].loc_override = false;
+        self.full_layout = true;
         self.attach(p, id, Some(at));
         self.subtree_paint(i);
     }
@@ -89,7 +91,7 @@ impl Tree {
             let st = e.layout.to_taffy();
             let node = e.node;
             taffy_ok(self.taffy.set_style(node, st));
-            self.touch(id.idx);
+            self.touch_layout(id.idx);
             if (old.display == Display::None) != (self.els[id.idx as usize].layout.display == Display::None) {
                 self.subtree_paint(id.idx);
             } else if old.padding != self.els[id.idx as usize].layout.padding {
@@ -182,7 +184,7 @@ impl Tree {
         if relayout && !e.layout.fixed_size() {
             let node = e.node;
             taffy_ok(self.taffy.mark_dirty(node));
-            self.touch(i);
+            self.touch_content(i);
         }
         self.flag(i, PAINT);
     }

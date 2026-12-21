@@ -15,7 +15,7 @@ pub use fonts::*;
 use layout::*;
 
 use crate::geom::*;
-use crate::render::primitive::Prim;
+use crate::render::primitive::{GlyphMode, Prim};
 use crate::style::{Sweep, Units};
 use ab_glyph::VariableFont;
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
@@ -25,6 +25,16 @@ type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState
 use std::rc::Rc;
 
 pub const ATLAS: i32 = 2048;
+/// Minimum em size (physical pixels) routed to resolution-independent Slug curve rendering
+/// instead of the A8 glyph atlas for static axis-aligned text.
+pub(crate) const SLUG_MIN_PX: f32 = 96.0;
+/// Minimum effective em size (physical pixels) for scaled units to route through Slug curves,
+/// preventing A8 atlas thrashing during continuous zoom animations while keeping static text
+/// on the 1-texel A8 atlas path.
+const SLUG_ZOOM_MIN_PX: f32 = 48.0;
+/// Maximum physical size (px) for vector shapes cached in the A8 atlas (matches one 256² atlas
+/// page); shapes larger than this route to resolution-independent Slug curves.
+const SLUG_SHAPE_MIN_PX: f32 = 256.0;
 const RUN_CAP: usize = 2048;
 /// A cluster's family and face (`pick_cluster`).
 type Pick = (u8, u8);
@@ -186,45 +196,398 @@ impl Key {
     }
 }
 
-/// A glyph slot's key (family, face, glyph, size step, phase), a halo's radius and kind.
-type GlowKey = ((u8, u8, u32, u32, u8), u8, Halo);
+/// A glyph slot's key `(family, face, glyph, size step, phase)` and SDF padding bucket.
+/// Both `u-glow` and `u-outline` at every continuous radius within the bucket share one SDF tile.
+type SdfKey = ((u8, u8, u32, u32, u8), u8);
 
-/// What a unit's halo is (`Text::halo_slot`): a soft glow (`u-glow`) or a crisp border
+/// Padding bucket (px) for a continuous halo radius `0 < r <= 32`.
+fn sdf_pad(r: f32) -> i32 {
+    if r <= 10.0 {
+        12
+    } else if r <= 22.0 {
+        24
+    } else {
+        34
+    }
+}
+
+/// What a unit's halo is (`Text::halo_slot` in tests): a soft glow (`u-glow`) or a crisp border
 /// (`u-outline`).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Halo {
     Glow,
     Outline,
 }
 
-/// `src` (`w` by `h` coverage) grown by `r` px: each pixel the most of `src` within `r` of it,
-/// a pixel reaching as far as its edge (half a pixel past its centre), so the border fades over
-/// the pixel past `r` (an anti-aliased edge).
-fn grown(src: &[f32], w: i32, h: i32, r: i32) -> Vec<f32> {
-    let reach = r as f32 + 1.0;
-    let mut taps = Vec::new();
-    for dy in -r..=r {
-        for dx in -r..=r {
-            let k = (reach - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0.0, 1.0);
-            if k > 0.0 {
-                taps.push((dx, dy, k));
+/// Finite sentinel for unseeded pixels in the squared Euclidean distance transform.
+const EDT_INF: f32 = 1e20;
+/// Sentinel seed coordinate when a row or column contains no seeded pixel.
+const NO_SEED: u32 = u32::MAX;
+
+/// 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, Theory of Computing 2012):
+/// computes `dst[q] = min_p ((q - p)^2 + src[p])` in O(n) time using reusable lower-envelope
+/// scratch buffers `v` and `z`.
+fn edt_1d(src: &[f32], dst: &mut [f32], v: &mut Vec<usize>, z: &mut Vec<f32>) {
+    let n = src.len();
+    if n == 0 || dst.len() < n {
+        return;
+    }
+    if v.len() < n {
+        v.resize(n, 0);
+    }
+    if z.len() < n + 1 {
+        z.resize(n + 1, 0.0);
+    }
+
+    let Some(first) = src.iter().position(|&val| val.is_finite() && val < EDT_INF) else {
+        dst[..n].fill(EDT_INF);
+        return;
+    };
+
+    let mut k = 0usize;
+    v[0] = first;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+
+    for (q, &fq) in src.iter().enumerate().skip(first + 1) {
+        if !fq.is_finite() || fq >= EDT_INF {
+            continue;
+        }
+        let s = loop {
+            let p = v[k];
+            let s = 0.5 * ((fq - src[p]) / (q - p) as f32 + (q + p) as f32);
+            if s <= z[k] && k > 0 {
+                k -= 1;
+            } else {
+                break s;
+            }
+        };
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f32::INFINITY;
+    }
+
+    let mut j = 0usize;
+    for (q, out) in dst[..n].iter_mut().enumerate() {
+        let qf = q as f32;
+        while z[j + 1] < qf {
+            j += 1;
+        }
+        let p = v[j];
+        let diff = qf - p as f32;
+        *out = diff * diff + src[p];
+    }
+}
+
+/// 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, Theory of Computing 2012)
+/// that also records the winning seed coordinate in `idx[q]` (`NO_SEED` if unseeded).
+fn edt_1d_idx(src: &[f32], dst: &mut [f32], idx: &mut [u32], v: &mut Vec<usize>, z: &mut Vec<f32>) {
+    let n = src.len();
+    if n == 0 || dst.len() < n || idx.len() < n {
+        return;
+    }
+    if v.len() < n {
+        v.resize(n, 0);
+    }
+    if z.len() < n + 1 {
+        z.resize(n + 1, 0.0);
+    }
+
+    let Some(first) = src.iter().position(|&val| val.is_finite() && val < EDT_INF) else {
+        dst[..n].fill(EDT_INF);
+        idx[..n].fill(NO_SEED);
+        return;
+    };
+
+    let mut k = 0usize;
+    v[0] = first;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+
+    for (q, &fq) in src.iter().enumerate().skip(first + 1) {
+        if !fq.is_finite() || fq >= EDT_INF {
+            continue;
+        }
+        let s = loop {
+            let p = v[k];
+            let s = 0.5 * ((fq - src[p]) / (q - p) as f32 + (q + p) as f32);
+            if s <= z[k] && k > 0 {
+                k -= 1;
+            } else {
+                break s;
+            }
+        };
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f32::INFINITY;
+    }
+
+    let mut j = 0usize;
+    for (q, (out_d, out_i)) in dst[..n].iter_mut().zip(&mut idx[..n]).enumerate() {
+        let qf = q as f32;
+        while z[j + 1] < qf {
+            j += 1;
+        }
+        let p = v[j];
+        let diff = qf - p as f32;
+        *out_d = diff * diff + src[p];
+        *out_i = p as u32;
+    }
+}
+
+/// Reusable scratch buffers for AA-EDT SDF generation (`Text::sdf_slot`).
+#[derive(Default)]
+struct HaloScratch {
+    buf: Vec<f32>,
+    tmp: Vec<f32>,
+    full_d2: Vec<f32>,
+    edge_sx: Vec<u32>,
+    edt_in: Vec<f32>,
+    edt_out: Vec<f32>,
+    edt_idx: Vec<u32>,
+    edt_v: Vec<usize>,
+    edt_z: Vec<f32>,
+}
+
+impl HaloScratch {
+    /// Computes an anti-aliased unsigned Euclidean distance field (Gustavson & Strand, Pattern
+    /// Recognition Letters 2011; Felzenszwalb & Huttenlocher, Theory of Computing 2012) from
+    /// linear coverage in `self.buf[..w * h]` (`[0, 1]`) and writes normalized SDF values
+    /// `u = clamp(1 - d / pad, 0, 1)` into `self.full_d2[..w * h]`, reusing all scratch buffers.
+    fn sdf(&mut self, w: i32, h: i32, pad: i32) {
+        if w <= 0 || h <= 0 || pad <= 0 {
+            return;
+        }
+        let (wu, hu) = (w as usize, h as usize);
+        let Some(len) = wu.checked_mul(hu) else {
+            return;
+        };
+        if self.buf.len() < len {
+            return;
+        }
+        let max_dim = wu.max(hu);
+        if self.tmp.len() < len {
+            self.tmp.resize(len, 0.0);
+        }
+        if self.full_d2.len() < len {
+            self.full_d2.resize(len, 0.0);
+        }
+        if self.edge_sx.len() < len {
+            self.edge_sx.resize(len, NO_SEED);
+        }
+        if self.edt_in.len() < max_dim {
+            self.edt_in.resize(max_dim, 0.0);
+        }
+        if self.edt_out.len() < max_dim {
+            self.edt_out.resize(max_dim, 0.0);
+        }
+        if self.edt_idx.len() < max_dim {
+            self.edt_idx.resize(max_dim, NO_SEED);
+        }
+
+        let mut has_solid = false;
+        let mut has_partial = false;
+        for &c in &self.buf[..len] {
+            if c >= 1.0 {
+                has_solid = true;
+            } else if c > 0.0 {
+                has_partial = true;
             }
         }
-    }
-    let mut out = vec![0f32; src.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let mut v = 0f32;
-            for &(dx, dy, k) in &taps {
-                let (sx, sy) = (x + dx, y + dy);
-                if (0..w).contains(&sx) && (0..h).contains(&sy) {
-                    v = v.max(src[(sy * w + sx) as usize] * k);
+        if !has_solid && !has_partial {
+            self.full_d2[..len].fill(0.0);
+            return;
+        }
+
+        let pad_f = pad as f32;
+
+        // Pass A: exact squared distance `d2_full` from solid ink (`c >= 1.0`).
+        if has_solid {
+            for y in 0..hu {
+                let row = y * wu;
+                for (&c, dst) in self.buf[row..row + wu].iter().zip(&mut self.edt_in[..wu]) {
+                    *dst = if c >= 1.0 { 0.0 } else { EDT_INF };
+                }
+                edt_1d(&self.edt_in[..wu], &mut self.tmp[row..row + wu], &mut self.edt_v, &mut self.edt_z);
+            }
+            for x in 0..wu {
+                for (y, dst) in self.edt_in[..hu].iter_mut().enumerate() {
+                    *dst = self.tmp[y * wu + x];
+                }
+                edt_1d(&self.edt_in[..hu], &mut self.edt_out[..hu], &mut self.edt_v, &mut self.edt_z);
+                for (y, &d2) in self.edt_out[..hu].iter().enumerate() {
+                    self.full_d2[y * wu + x] = d2;
                 }
             }
-            out[(y * w + x) as usize] = v;
+        }
+
+        if !has_partial {
+            for out in &mut self.full_d2[..len] {
+                let d = out.max(0.0).sqrt();
+                *out = (1.0 - d / pad_f).clamp(0.0, 1.0);
+            }
+            return;
+        }
+
+        // Pass B: exact nearest anti-aliased boundary seed (`c > 0.0`) with subpixel offset
+        // `1 - c`, refined over the seed's 3x3 neighborhood when `c < 1.0`.
+        for y in 0..hu {
+            let row = y * wu;
+            for (&c, dst) in self.buf[row..row + wu].iter().zip(&mut self.edt_in[..wu]) {
+                *dst = if c > 0.0 { 0.0 } else { EDT_INF };
+            }
+            edt_1d_idx(
+                &self.edt_in[..wu],
+                &mut self.tmp[row..row + wu],
+                &mut self.edge_sx[row..row + wu],
+                &mut self.edt_v,
+                &mut self.edt_z,
+            );
+        }
+        for x in 0..wu {
+            for (y, dst) in self.edt_in[..hu].iter_mut().enumerate() {
+                *dst = self.tmp[y * wu + x];
+            }
+            edt_1d_idx(
+                &self.edt_in[..hu],
+                &mut self.edt_out[..hu],
+                &mut self.edt_idx[..hu],
+                &mut self.edt_v,
+                &mut self.edt_z,
+            );
+            let xf = x as f32;
+            for y in 0..hu {
+                let idx = y * wu + x;
+                let c = self.buf[idx];
+                let d = if c >= 1.0 {
+                    0.0
+                } else if c > 0.0 {
+                    1.0 - c
+                } else {
+                    let mut d = if has_solid { self.full_d2[idx].max(0.0).sqrt() } else { EDT_INF };
+                    let sy = self.edt_idx[y];
+                    if sy != NO_SEED {
+                        let syi = sy as usize;
+                        let sx = self.edge_sx[syi * wu + x];
+                        if sx != NO_SEED {
+                            let sxi = sx as usize;
+                            let dist_s = self.edt_out[y].max(0.0).sqrt();
+                            let cs = self.buf[syi * wu + sxi];
+                            let mut d_edge = dist_s + (1.0 - cs);
+                            if cs < 1.0 && dist_s < pad_f + 1.5 {
+                                let yf = y as f32;
+                                let y0 = syi.saturating_sub(1);
+                                let y1 = (syi + 1).min(hu - 1);
+                                let x0 = sxi.saturating_sub(1);
+                                let x1 = (sxi + 1).min(wu - 1);
+                                for ny in y0..=y1 {
+                                    let nrow = ny * wu;
+                                    let ndy = yf - ny as f32;
+                                    let ndy2 = ndy * ndy;
+                                    for nx in x0..=x1 {
+                                        if nx == sxi && ny == syi {
+                                            continue;
+                                        }
+                                        let cn = self.buf[nrow + nx];
+                                        if cn > 0.0 {
+                                            let ndx = xf - nx as f32;
+                                            let cand = (ndx * ndx + ndy2).sqrt() + (1.0 - cn);
+                                            if cand < d_edge {
+                                                d_edge = cand;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            d = d.min(d_edge);
+                        }
+                    }
+                    d
+                };
+                self.full_d2[idx] = (1.0 - d / pad_f).clamp(0.0, 1.0);
+            }
         }
     }
-    out
+
+    /// Replaces `self.buf[..w * h]` with an anti-aliased outline of radius `r` px using the
+    /// separable squared Euclidean distance transform (Felzenszwalb & Huttenlocher, 2012).
+    #[cfg(test)]
+    fn grow(&mut self, w: i32, h: i32, r: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let (wu, hu) = (w as usize, h as usize);
+        let Some(len) = wu.checked_mul(hu) else {
+            return;
+        };
+        if self.buf.len() < len {
+            return;
+        }
+        if r <= 0 {
+            for v in &mut self.buf[..len] {
+                *v = if v.is_finite() { v.clamp(0.0, 255.0) } else { 0.0 };
+            }
+            return;
+        }
+
+        let rf = r as f32;
+        let reach = rf + 1.0;
+        let reach2 = reach * reach;
+        let max_dim = wu.max(hu);
+        if self.tmp.len() < len {
+            self.tmp.resize(len, 0.0);
+        }
+        if self.edt_in.len() < max_dim {
+            self.edt_in.resize(max_dim, 0.0);
+        }
+        if self.edt_out.len() < max_dim {
+            self.edt_out.resize(max_dim, 0.0);
+        }
+
+        // Pass 1 (horizontal): seed squared distance from anti-aliased coverage and transform
+        // each row. A boundary pixel of coverage `c in (0, 1)` sits `delta = 1 - c` px behind
+        // the ink edge; seeding `f = (r + delta)^2 - r^2 = delta * (2r + delta)` yields
+        // `sqrt(r^2 + f) = r + delta`, preserving exact anti-aliased coverage `r + 1 - d = c`
+        // at the outer outline edge while remaining exact (`f = 0`) for solid ink (`c = 1`).
+        for y in 0..hu {
+            let row = y * wu;
+            for (&v, dst) in self.buf[row..row + wu].iter().zip(&mut self.edt_in[..wu]) {
+                *dst = if v >= 255.0 {
+                    0.0
+                } else if v > 0.0 {
+                    let delta = (255.0 - v) * (1.0 / 255.0);
+                    delta * (2.0 * rf + delta)
+                } else {
+                    EDT_INF
+                };
+            }
+            edt_1d(&self.edt_in[..wu], &mut self.tmp[row..row + wu], &mut self.edt_v, &mut self.edt_z);
+        }
+
+        // Pass 2 (vertical): transform each column, then map Euclidean distance to coverage.
+        for x in 0..wu {
+            for (y, dst) in self.edt_in[..hu].iter_mut().enumerate() {
+                *dst = self.tmp[y * wu + x];
+            }
+            edt_1d(&self.edt_in[..hu], &mut self.edt_out[..hu], &mut self.edt_v, &mut self.edt_z);
+            for (y, &d2) in self.edt_out[..hu].iter().enumerate() {
+                let cov = if d2 < reach2 { (reach - d2.max(0.0).sqrt()).clamp(0.0, 1.0) * 255.0 } else { 0.0 };
+                let idx = y * wu + x;
+                let src_v = self.buf[idx];
+                self.buf[idx] = if src_v.is_finite() { cov.max(src_v) } else { cov };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn grown(src: &[f32], w: i32, h: i32, r: i32) -> Vec<f32> {
+    let mut scratch = HaloScratch { buf: src.to_vec(), ..Default::default() };
+    scratch.grow(w, h, r);
+    scratch.buf
 }
 
 #[derive(Clone, Copy)]
@@ -255,8 +618,11 @@ pub struct Para {
     /// Width of the widest line, before alignment.
     pub ink_w: i32,
     pub truncated: bool,
-    /// What each glyph is, to raster it again at another size (a scaled unit, `Units`).
+    /// What each glyph is, to raster it again at another size (a scaled unit, `Units`) or draw
+    /// resolution-independently with Slug.
     src: Vec<GlyphSrc>,
+    /// Exact em size (px) laid out.
+    size: f32,
     /// The size laid out, in `SIZE_STEPS` per px.
     q: u32,
     /// The atlas pages its glyphs are on (`page_mask`).
@@ -333,6 +699,21 @@ fn glyph_swept(x: i32, y: i32, uv: Rect, unlit: Color, lit: Color, k: f32, rtl: 
     strip(b, uv.w, unlit, out);
 }
 
+/// Maps a karaoke sweep fraction `ks` and run direction `rtl` to `Prim::Slug`'s
+/// `(color, lit, sweep)` fields. For RTL partial sweeps (`0 < ks < 1`), swapping `(unlit, lit)`
+/// with `1 - ks` mirrors the soft sweep edge horizontally without flipping the glyph outline.
+fn slug_sweep(unlit: Color, lit: Color, ks: f32, rtl: bool) -> (Color, Color, f32) {
+    if ks.is_nan() || ks <= 0.0 {
+        (unlit, unlit, 0.0)
+    } else if ks >= 1.0 {
+        (lit, lit, 0.0)
+    } else if rtl {
+        (lit, unlit, 1.0 - ks)
+    } else {
+        (unlit, lit, ks)
+    }
+}
+
 impl Para {
     pub(crate) fn prims(&self, x: i32, y: i32, color: Color, clip: Rect, out: &mut Vec<Prim>) {
         for &(gx, gy, uv) in &self.glyphs {
@@ -353,15 +734,89 @@ impl Para {
 }
 
 impl Text {
+    /// Looks up or packs a glyph's quadratic Bézier curves into the Slug curve atlas, returning
+    /// its entry (with unscaled y-down ink bounds) and the face's units per em.
+    fn slug_glyph(&mut self, fam: u8, face: u8, id: GlyphId) -> Option<(crate::render::slug::SlugEntry, f32)> {
+        let kept = self.families.get(fam as usize)?.faces.get(face as usize)?;
+        let upem = kept.upem;
+        if !upem.is_finite() || upem <= 0.0 {
+            return None;
+        }
+        let font = &kept.font;
+        let entry = self.slug.glyph((fam, face, id.0 as u32), || {
+            let o = font.outline(id)?;
+            let curves = crate::render::slug::curves_from_ab_glyph(&o);
+            (!curves.is_empty()).then_some(curves)
+        })?;
+        Some((entry, upem))
+    }
+
+    /// Emits display primitives for a laid-out paragraph `p` at `(x, y)`: A8 atlas glyphs below
+    /// `SLUG_MIN_PX` and resolution-independent Slug curve primitives at or above `SLUG_MIN_PX`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prims_para(
+        &mut self,
+        p: &Para,
+        x: i32,
+        y: i32,
+        color: Color,
+        sweep: Option<Sweep>,
+        clip: Rect,
+        out: &mut Vec<Prim>,
+    ) {
+        if p.size >= SLUG_MIN_PX {
+            let (xf, yf) = (x as f32, y as f32);
+            for (s, &c) in p.src.iter().zip(&p.chars) {
+                let Some((entry, upem)) = self.slug_glyph(s.fam, s.face, s.id) else { continue };
+                let sc = p.size / upem;
+                let ox = xf + s.pen + entry.bounds[0] * sc;
+                let oy = yf + s.base as f32 - s.rise + entry.bounds[1] * sc;
+                let w_px = (entry.bounds[2] - entry.bounds[0]) * sc;
+                let h_px = (entry.bounds[3] - entry.bounds[1]) * sc;
+                if !(ox.is_finite()
+                    && oy.is_finite()
+                    && w_px.is_finite()
+                    && h_px.is_finite()
+                    && w_px > 0.0
+                    && h_px > 0.0)
+                {
+                    continue;
+                }
+                let (c0, c_lit, sw_val) = match sweep {
+                    Some(sw) => slug_sweep(color, sw.lit, sw.at - c as f32, s.rtl),
+                    None => (color, color, 0.0),
+                };
+                let prim = Prim::Slug {
+                    o: [ox, oy],
+                    m: [w_px, 0.0, 0.0, h_px],
+                    header: entry.header,
+                    color: c0,
+                    lit: c_lit,
+                    sweep: sw_val,
+                };
+                if clip.intersects(&prim.bounds()) {
+                    out.push(prim);
+                }
+            }
+            return;
+        }
+        match sweep {
+            Some(sw) => p.prims_swept(x, y, color, sw, clip, out),
+            None => p.prims(x, y, color, clip, out),
+        }
+    }
+
     /// `Para::prims` (or `prims_swept`) with each unit drawn its own way (`Units`): faded, given
     /// its colour, and, unless at rest, moved by its offset (`k` px per dip), scaled and turned
     /// about its centre (across its glyphs, at the middle of their line's body) as a
-    /// `Prim::GlyphXf`: sub-pixel, so a unit glides and settles without stepping a pixel. A
-    /// unit at rest is the crisp glyph laid out. Scaled, a glyph is rastered at the nearest
-    /// whole-px size (an animated scale adds a few atlas sizes, not one per frame) and the rest
-    /// of the scale is the map's. A glowing unit has a halo under every glyph of the text (its
-    /// glyph blurred once, `halo_slot`) and an outlined one a border (the glyph grown); `turn` (degrees clockwise, about the text's centre plus
-    /// an origin in px) turns the whole text after.
+    /// `Prim::GlyphXf` (or `Prim::Slug` at or above `SLUG_MIN_PX`): sub-pixel, so a unit glides
+    /// and settles without stepping a pixel. A unit at rest below `SLUG_MIN_PX` is the crisp
+    /// glyph laid out. Scaled below `SLUG_MIN_PX`, a glyph is rastered at the nearest whole-px
+    /// size (an animated scale adds a few atlas sizes, not one per frame) and the rest of the
+    /// scale is the map's. A glowing or outlined unit shares a single AA-EDT SDF tile
+    /// (`sdf_slot`) evaluated continuously in the renderer (`GlyphMode::Glow` / `Outline`),
+    /// cropped to the active radius's margin; `turn` (degrees clockwise, about the text's centre
+    /// plus an origin in px) turns the whole text after.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prims_units(
         &mut self,
@@ -376,6 +831,7 @@ impl Text {
         clip: Rect,
         out: &mut Vec<Prim>,
     ) {
+        let para_slug = p.size >= SLUG_MIN_PX;
         let size = p.q as f32 / SIZE_STEPS;
         let still = |f: &crate::style::UnitFx| {
             f.dx == 0.0 && f.dy == 0.0 && f.rotate == 0.0 && f.scale == 1.0 && f.scale_y == 1.0
@@ -414,7 +870,7 @@ impl Text {
         };
         // Halos go under every glyph of the text.
         let (mut halos, start) = (Vec::new(), out.len());
-        for (j, (&(gx, gy, uv), &c)) in p.glyphs.iter().zip(&p.chars).enumerate() {
+        for (j, (&s, &c)) in p.src.iter().zip(&p.chars).enumerate() {
             let u = units.of(c);
             let fx = u.map(|u| units.fx[u]).unwrap_or_default();
             let mut unlit = color;
@@ -425,14 +881,129 @@ impl Text {
             let mut lit = sweep.map_or(unlit, |s| s.lit);
             lit[3] = sweep.map_or(unlit[3], |s| s.lit[3] * fx.opacity);
             let ks = sweep.map_or(0.0, |s| s.at - c as f32);
-            let glow = (fx.glow * k).round() as i32;
-            let glowing = glow > 0 && fx.glow_fg[3] * unlit[3] > 1.0 / 255.0;
-            let outline = (fx.outline * k).round() as i32;
-            let outlined = outline > 0 && fx.outline_fg[3] * unlit[3] > 1.0 / 255.0;
-            let glowing = glowing || outlined;
+            let glow_raw = fx.glow * k;
+            let glow_r = if glow_raw.is_finite() { glow_raw.clamp(0.0, 32.0) } else { 0.0 };
+            let glowing = glow_r > 0.05 && fx.glow_fg[3] * unlit[3] > 1.0 / 255.0;
+            let outline_raw = fx.outline * k;
+            let outline_r = if outline_raw.is_finite() { outline_raw.clamp(0.0, 32.0) } else { 0.0 };
+            let outlined = outline_r > 0.05 && fx.outline_fg[3] * unlit[3] > 1.0 / 255.0;
+            let has_halo = glowing || outlined;
             let moved = u.is_some() && !still(&fx);
-            let s = p.src[j];
-            if !moved && !turned && !glowing {
+            let zoomed = moved && ((fx.scale - 1.0).abs() > 0.01 || (fx.scale_y - 1.0).abs() > 0.01);
+            let use_slug = para_slug || (zoomed && p.size * fx.scale.max(fx.scale_y) >= SLUG_ZOOM_MIN_PX);
+
+            if use_slug {
+                let body = s.base as f32 - p.size * 0.35;
+                let cu = u.filter(|_| moved).map_or(s.pen, |u| centre[u]);
+                if has_halo && p.size.is_finite() && p.size > 0.0 {
+                    let px = if moved { (p.size * fx.scale.max(fx.scale_y)).round().max(1.0) } else { p.size };
+                    let r = px / p.size;
+                    if r.is_finite() && r > 0.0 {
+                        let q = size_step(px).max(SIZE_STEPS as u32);
+                        let pen = cu + (s.pen - cu) * r;
+                        let (whole, phase) = pen_cell(pen);
+                        let base_y = body + (s.base as f32 - s.rise - body) * r;
+                        for (hr, fg, is_outline) in [(glow_r, fx.glow_fg, false), (outline_r, fx.outline_fg, true)] {
+                            if hr <= 0.05 || fg[3] * unlit[3] <= 1.0 / 255.0 {
+                                continue;
+                            }
+                            let pad = sdf_pad(hr);
+                            if let Some(h) = self.sdf_slot(s.fam, s.face, s.id, q, phase, pad) {
+                                let m_pad = (hr.ceil() as i32 + 1).min(pad);
+                                let trim = pad - m_pad;
+                                let sub_uv =
+                                    Rect::new(h.uv.x + trim, h.uv.y + trim, h.uv.w - 2 * trim, h.uv.h - 2 * trim);
+                                if sub_uv.is_empty() {
+                                    continue;
+                                }
+                                let gpos = ((x + whole + h.bx + pad) as f32, y as f32 + base_y + (h.by + pad) as f32);
+                                let (ho_base, hm_base) = if moved {
+                                    let (cx, cy) = (x as f32 + cu, y as f32 + body);
+                                    let (sx, sy) = (fx.scale / r, fx.scale_y / r);
+                                    let (sin, cos) = fx.rotate.to_radians().sin_cos();
+                                    let m = [cos * sx, sin * sx, -sin * sy, cos * sy];
+                                    let (rx, ry) = (gpos.0 - cx, gpos.1 - cy);
+                                    (
+                                        [
+                                            cx + fx.dx * k + m[0] * rx + m[2] * ry,
+                                            cy + fx.dy * k + m[1] * rx + m[3] * ry,
+                                        ],
+                                        m,
+                                    )
+                                } else {
+                                    ([gpos.0, gpos.1], [1.0, 0.0, 0.0, 1.0])
+                                };
+                                let (ho_base, hm_base) = place(ho_base, hm_base);
+                                let g = m_pad as f32;
+                                let ho = [
+                                    ho_base[0] - (hm_base[0] + hm_base[2]) * g,
+                                    ho_base[1] - (hm_base[1] + hm_base[3]) * g,
+                                ];
+                                let mut hc = fg;
+                                hc[3] *= unlit[3];
+                                let mode = if is_outline {
+                                    GlyphMode::Outline { radius: hr, pad: pad as f32 }
+                                } else {
+                                    GlyphMode::Glow { radius: hr, pad: pad as f32 }
+                                };
+                                let halo = Prim::GlyphXf {
+                                    o: ho,
+                                    m: hm_base,
+                                    uv: sub_uv,
+                                    color: hc,
+                                    lit: hc,
+                                    sweep: 0.0,
+                                    mode,
+                                };
+                                if clip.intersects(&halo.bounds()) {
+                                    halos.push(halo);
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some((entry, upem)) = self.slug_glyph(s.fam, s.face, s.id) else { continue };
+                let sc = p.size / upem;
+                let gx0 = x as f32 + s.pen + entry.bounds[0] * sc;
+                let gy0 = y as f32 + s.base as f32 - s.rise + entry.bounds[1] * sc;
+                let w_px = (entry.bounds[2] - entry.bounds[0]) * sc;
+                let h_px = (entry.bounds[3] - entry.bounds[1]) * sc;
+                if !(gx0.is_finite()
+                    && gy0.is_finite()
+                    && w_px.is_finite()
+                    && h_px.is_finite()
+                    && w_px > 0.0
+                    && h_px > 0.0)
+                {
+                    continue;
+                }
+                let (o_unit, m_unit) = if moved {
+                    let (cx, cy) = (x as f32 + cu, y as f32 + body);
+                    let (sin, cos) = fx.rotate.to_radians().sin_cos();
+                    let um = [cos * fx.scale, sin * fx.scale, -sin * fx.scale_y, cos * fx.scale_y];
+                    let (rx, ry) = (gx0 - cx, gy0 - cy);
+                    (
+                        [cx + fx.dx * k + um[0] * rx + um[2] * ry, cy + fx.dy * k + um[1] * rx + um[3] * ry],
+                        [um[0] * w_px, um[1] * w_px, um[2] * h_px, um[3] * h_px],
+                    )
+                } else {
+                    ([gx0, gy0], [w_px, 0.0, 0.0, h_px])
+                };
+                let (o, m) = place(o_unit, m_unit);
+                if !(o[0].is_finite() && o[1].is_finite() && m.iter().all(|v| v.is_finite())) {
+                    continue;
+                }
+                let (c0, c_lit, sw_val) =
+                    if sweep.is_some() { slug_sweep(unlit, lit, ks, s.rtl) } else { (unlit, unlit, 0.0) };
+                let g = Prim::Slug { o, m, header: entry.header, color: c0, lit: c_lit, sweep: sw_val };
+                if clip.intersects(&g.bounds()) {
+                    out.push(g);
+                }
+                continue;
+            }
+
+            let Some(&(gx, gy, uv)) = p.glyphs.get(j) else { continue };
+            if !moved && !turned && !has_halo {
                 glyph_swept_in(clip, x + gx, y + gy, uv, unlit, lit, ks, s.rtl, out);
                 continue;
             }
@@ -466,17 +1037,28 @@ impl Text {
             };
             let (o, m) = place(o, m);
             // The glow, then the border over it, both under every glyph.
-            for (r, fg, kind) in [(glow, fx.glow_fg, Halo::Glow), (outline, fx.outline_fg, Halo::Outline)] {
-                if r <= 0 || fg[3] * unlit[3] <= 1.0 / 255.0 {
+            for (hr, fg, is_outline) in [(glow_r, fx.glow_fg, false), (outline_r, fx.outline_fg, true)] {
+                if hr <= 0.05 || fg[3] * unlit[3] <= 1.0 / 255.0 {
                     continue;
                 }
-                let r = r.min(32);
-                if let Some(h) = self.halo_slot(s.fam, s.face, s.id, q, phase, r, kind) {
-                    let g = r as f32;
+                let pad = sdf_pad(hr);
+                if let Some(h) = self.sdf_slot(s.fam, s.face, s.id, q, phase, pad) {
+                    let m_pad = (hr.ceil() as i32 + 1).min(pad);
+                    let trim = pad - m_pad;
+                    let sub_uv = Rect::new(h.uv.x + trim, h.uv.y + trim, h.uv.w - 2 * trim, h.uv.h - 2 * trim);
+                    if sub_uv.is_empty() {
+                        continue;
+                    }
+                    let g = m_pad as f32;
                     let ho = [o[0] - (m[0] + m[2]) * g, o[1] - (m[1] + m[3]) * g];
                     let mut hc = fg;
                     hc[3] *= unlit[3];
-                    let halo = Prim::GlyphXf { o: ho, m, uv: h.uv, color: hc, lit: hc, sweep: 0.0 };
+                    let mode = if is_outline {
+                        GlyphMode::Outline { radius: hr, pad: pad as f32 }
+                    } else {
+                        GlyphMode::Glow { radius: hr, pad: pad as f32 }
+                    };
+                    let halo = Prim::GlyphXf { o: ho, m, uv: sub_uv, color: hc, lit: hc, sweep: 0.0, mode };
                     if clip.intersects(&halo.bounds()) {
                         halos.push(halo);
                     }
@@ -486,7 +1068,7 @@ impl Text {
                 glyph_swept_in(clip, gpos.0 as i32, gpos.1 as i32, uv, unlit, lit, ks, s.rtl, out);
                 continue;
             }
-            let g = Prim::GlyphXf { o, m, uv, color: unlit, lit, sweep: ks };
+            let g = Prim::GlyphXf { o, m, uv, color: unlit, lit, sweep: ks, mode: GlyphMode::Coverage };
             if clip.intersects(&g.bounds()) {
                 out.push(g);
             }
@@ -496,78 +1078,65 @@ impl Text {
         }
     }
 
-    /// A glyph's halo (`prims_units`), its cell grown by `r` px on every side, rastered once: a
-    /// glow is the glyph blurred by `r` (two box passes each way, about a gaussian of radius `r`);
-    /// an outline is the glyph grown by `r` (each pixel the most of the glyph within `r` of it,
-    /// its edge anti-aliased), a border once the glyph is drawn over it.
+    /// Single-tile AA-EDT unsigned distance field for glyph `(fam, face, id, q, phase)`, padded
+    /// by `pad` px on every side. Shared across `u-glow`, `u-outline`, and every continuous
+    /// radius within the bucket (`sdf_pad`).
     #[allow(clippy::too_many_arguments)]
-    fn halo_slot(&mut self, fam: u8, face: u8, id: GlyphId, q: u32, phase: u8, r: i32, kind: Halo) -> Option<Slot> {
-        let key: GlowKey = ((fam, face, id.0 as u32, q, phase), r as u8, kind);
+    fn sdf_slot(&mut self, fam: u8, face: u8, id: GlyphId, q: u32, phase: u8, pad: i32) -> Option<Slot> {
+        if pad <= 0 || pad > u8::MAX as i32 {
+            return None;
+        }
+        let key: SdfKey = ((fam, face, id.0 as u32, q, phase), pad as u8);
         if let Some(&s) = self.glows.get(&key) {
             return self.hit(s);
         }
         let base = self.slot(fam, face, id, q, phase)?;
-        let (w, h) = (base.uv.w + 2 * r, base.uv.h + 2 * r);
-        let mut buf = vec![0f32; (w * h) as usize];
+        if base.uv.w <= 0 || base.uv.h <= 0 {
+            self.glows.insert(key, None);
+            return None;
+        }
+        let (w, h) = (base.uv.w + 2 * pad, base.uv.h + 2 * pad);
+        let len = (w as usize).checked_mul(h as usize)?;
+        if self.halo.buf.len() < len {
+            self.halo.buf.resize(len, 0.0);
+        }
+        self.halo.buf[..len].fill(0.0);
+        let bw = base.uv.w as usize;
         for yy in 0..base.uv.h {
-            for xx in 0..base.uv.w {
-                let v = self.atlas[((base.uv.y + yy) * ATLAS + base.uv.x + xx) as usize];
-                buf[((yy + r) * w + xx + r) as usize] = v as f32;
+            let src_row = ((base.uv.y + yy) * ATLAS + base.uv.x) as usize;
+            let dst_row = ((yy + pad) * w + pad) as usize;
+            for (&v, dst) in self.atlas[src_row..src_row + bw].iter().zip(&mut self.halo.buf[dst_row..dst_row + bw]) {
+                *dst = v as f32 / 255.0;
             }
         }
-        if kind == Halo::Outline {
-            buf = grown(&buf, w, h, r);
-            return self.keep_halo(key, &buf, w, h, 1.0, base, r);
-        }
-        // Box blur of radius b, twice each way.
-        let b = (r / 2).max(1);
-        let mut tmp = vec![0f32; buf.len()];
-        let pass = |src: &[f32], dst: &mut [f32], horizontal: bool| {
-            let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-            let at = |line: i32, i: i32| if horizontal { (line * w + i) as usize } else { (i * w + line) as usize };
-            for line in 0..lines {
-                let mut sum = 0.0;
-                for i in -b..=b {
-                    if (0..n).contains(&i) {
-                        sum += src[at(line, i)];
-                    }
-                }
-                for i in 0..n {
-                    dst[at(line, i)] = sum / (2 * b + 1) as f32;
-                    let (add, sub) = (i + b + 1, i - b);
-                    if add < n {
-                        sum += src[at(line, add)];
-                    }
-                    if sub >= 0 {
-                        sum -= src[at(line, sub)];
-                    }
-                }
-            }
-        };
-        for horizontal in [true, true, false, false] {
-            pass(&buf, &mut tmp, horizontal);
-            std::mem::swap(&mut buf, &mut tmp);
-        }
-        // Brighter than the glyph's average: a halo, not a shadow.
-        self.keep_halo(key, &buf, w, h, 2.0, base, r)
-    }
-
-    /// A halo's coverage `buf` (`w` by `h`, times `gain`) written into the atlas and kept under `key`.
-    #[allow(clippy::too_many_arguments)]
-    fn keep_halo(&mut self, key: GlowKey, buf: &[f32], w: i32, h: i32, gain: f32, base: Slot, r: i32) -> Option<Slot> {
+        self.halo.sdf(w, h, pad);
         let slot = self.alloc(w, h).map(|(ox, oy)| {
+            let wu = w as usize;
             for yy in 0..h {
-                for xx in 0..w {
-                    let v = (buf[(yy * w + xx) as usize] * gain).min(255.0);
-                    self.atlas[((oy + yy) * ATLAS + ox + xx) as usize] = (v + 0.5) as u8;
+                let src_row = yy as usize * wu;
+                let dst_row = ((oy + yy) * ATLAS + ox) as usize;
+                for (&u, dst) in
+                    self.halo.full_d2[src_row..src_row + wu].iter().zip(&mut self.atlas[dst_row..dst_row + wu])
+                {
+                    *dst = (u * 255.0 + 0.5) as u8;
                 }
             }
             let uv = Rect::new(ox, oy, w, h);
             self.wrote(uv);
-            Slot { uv, bx: base.bx - r, by: base.by - r }
+            Slot { uv, bx: base.bx - pad, by: base.by - pad }
         });
         self.glows.insert(key, slot);
         slot
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn halo_slot(&mut self, fam: u8, face: u8, id: GlyphId, q: u32, phase: u8, r: i32, kind: Halo) -> Option<Slot> {
+        let _ = kind;
+        if r <= 0 {
+            return None;
+        }
+        self.sdf_slot(fam, face, id, q, phase, sdf_pad((r as f32).min(32.0)))
     }
 }
 
@@ -635,9 +1204,12 @@ pub struct Text {
     /// The family chosen over the default ones (`set_font`), first in the fallback order.
     font: Option<String>,
     pub(crate) atlas: Vec<u8>,
+    pub(crate) slug: crate::render::slug::SlugAtlas,
     slots: HashMap<(u8, u8, u32, u32, u8), Option<Slot>>,
-    /// Glyph halos (`halo_slot`): a slot's key, the halo's radius and kind.
-    glows: HashMap<GlowKey, Option<Slot>>,
+    /// Single-tile AA-EDT SDF halos (`sdf_slot`): a slot's key and padding bucket.
+    glows: HashMap<SdfKey, Option<Slot>>,
+    /// Reusable scratch buffers for AA-EDT SDF generation (`sdf_slot`).
+    halo: HaloScratch,
     icons: HashMap<IconKey, Option<Slot>>,
     /// Vector shapes by (digest, px).
     shapes: HashMap<(u64, u32), Option<ShapeTile>>,
@@ -712,8 +1284,10 @@ impl Text {
             system_chain,
             font: None,
             atlas: vec![0; (ATLAS * ATLAS) as usize],
+            slug: crate::render::slug::SlugAtlas::new(),
             slots: HashMap::default(),
             glows: HashMap::default(),
+            halo: HaloScratch::default(),
             icons: HashMap::default(),
             shapes: HashMap::default(),
             marks: HashMap::default(),
@@ -765,6 +1339,7 @@ impl Text {
         self.families = families;
         self.font = family.map(str::to_owned);
         self.start_over();
+        self.slug.clear();
         self.measures.clear();
         self.shaped.clear();
         self.shaper.clear();
@@ -785,15 +1360,16 @@ impl Text {
         TextCounts { rasterized: self.stats_rasterized, laid_out: self.stats_laid_out, measured: self.stats_measured }
     }
 
-    /// Atlas pixels written that no backend has taken yet.
+    /// Atlas pixels or Slug curve data written that no backend has taken yet.
     pub fn has_uploads(&self) -> bool {
-        !self.uploads.is_empty()
+        !self.uploads.is_empty() || self.slug.has_dirty()
     }
 
-    /// The whole atlas goes to the backend again (new backend, device loss).
+    /// The whole atlas and Slug curve buffer go to the backend again (new backend, device loss).
     pub(crate) fn reupload_all(&mut self) {
         self.uploads.clear();
         self.uploads.push(Rect::new(0, 0, ATLAS, ATLAS));
+        self.slug.reupload_all();
     }
 
     pub(crate) fn take_uploads(&mut self) -> Vec<Rect> {
@@ -859,7 +1435,8 @@ impl Text {
         sh
     }
 
-    /// Glyph primitives of a vector shape `size` px square, centred on (cx, cy) by its ink.
+    /// Primitives of a vector shape `size` px square, centred on (cx, cy) by its ink:
+    /// resolution-independent Slug curves above `SLUG_SHAPE_MIN_PX`, A8 atlas tiles up to it.
     pub(crate) fn shape_prims(
         &mut self,
         shape: &crate::vector::Shape,
@@ -869,6 +1446,34 @@ impl Text {
         color: Color,
         out: &mut Vec<Prim>,
     ) {
+        if size > SLUG_SHAPE_MIN_PX {
+            if !size.is_finite()
+                || !cx.is_finite()
+                || !cy.is_finite()
+                || shape.is_empty()
+                || !shape.view.is_finite()
+                || shape.view <= 0.0
+            {
+                return;
+            }
+            let Some(entry) = self.slug.shape(shape.key, || {
+                let mut v = Vec::new();
+                shape.to_quad_curves(&mut v);
+                (!v.is_empty()).then_some(v)
+            }) else {
+                return;
+            };
+            let sc = size / shape.view;
+            let w_px = (entry.bounds[2] - entry.bounds[0]) * sc;
+            let h_px = (entry.bounds[3] - entry.bounds[1]) * sc;
+            if !(w_px.is_finite() && h_px.is_finite() && w_px > 0.0 && h_px > 0.0) {
+                return;
+            }
+            let o = [cx - w_px * 0.5, cy - h_px * 0.5];
+            let m = [w_px, 0.0, 0.0, h_px];
+            out.push(Prim::Slug { o, m, header: entry.header, color, lit: color, sweep: 0.0 });
+            return;
+        }
         let px = size.round().clamp(1.0, 1024.0) as u32;
         let key = (shape.key, px);
         let hit = match self.shapes.get(&key) {
@@ -1286,8 +1891,66 @@ mod outline {
         assert!(at(6, 6) > 0.0 && at(6, 6) < 255.0, "the corner, partly: {}", at(6, 6));
         assert_eq!((at(7, 4), at(8, 8)), (0.0, 0.0), "past the width, nothing");
     }
+
+    /// AA-EDT SDF: exact Euclidean distances on solid ink, continuous subpixel offsets across
+    /// partial coverage (including `c -> 0+` and `c = 0.5`), and thin strokes without solid ink.
+    #[test]
+    fn aa_edt_sdf_is_exact_and_subpixel_continuous() {
+        let mut scratch = super::HaloScratch::default();
+        let pad = 12;
+        let pad_f = pad as f32;
+        let to_d = |u: f32| (1.0 - u) * pad_f;
+
+        // 1. Isolated solid pixel at (12, 12) in a 25x25 grid.
+        let (w, h) = (25, 25);
+        scratch.buf = vec![0.0; (w * h) as usize];
+        scratch.buf[(12 * w + 12) as usize] = 1.0;
+        scratch.sdf(w, h, pad);
+        let at = |s: &super::HaloScratch, x: i32, y: i32| to_d(s.full_d2[(y * w + x) as usize]);
+        assert!(at(&scratch, 12, 12).abs() < 1e-5);
+        assert!((at(&scratch, 14, 12) - 2.0).abs() < 1e-5);
+        assert!((at(&scratch, 14, 14) - 8.0_f32.sqrt()).abs() < 1e-5);
+        assert_eq!(scratch.full_d2[(12 * w + 24) as usize], 0.0);
+
+        // 2. Vertical edge with continuous subpixel coverage `c` at x = 5: d(6) = 2 - c.
+        let (w, h) = (16, 5);
+        let mut prev_d6 = f32::INFINITY;
+        for c in [0.0, 0.01, 0.25, 0.49, 0.5, 0.51, 0.75, 0.99, 1.0] {
+            scratch.buf = vec![0.0; (w * h) as usize];
+            for y in 0..h {
+                for x in 0..=4 {
+                    scratch.buf[(y * w + x) as usize] = 1.0;
+                }
+                scratch.buf[(y * w + 5) as usize] = c;
+            }
+            scratch.sdf(w, h, pad);
+            let d5 = to_d(scratch.full_d2[(2 * w + 5) as usize]);
+            let d6 = to_d(scratch.full_d2[(2 * w + 6) as usize]);
+            assert!((d5 - (1.0 - c)).abs() < 1e-5, "c={c}: d5={d5}");
+            assert!((d6 - (2.0 - c)).abs() < 1e-5, "c={c}: d6={d6}");
+            assert!(d6 < prev_d6, "c={c}: non-monotonic d6={d6} >= {prev_d6}");
+            prev_d6 = d6;
+        }
+
+        // 3. Thin 1px horizontal stroke with no solid pixels (`c = 0.6` everywhere on row 6).
+        let (w, h) = (13, 13);
+        scratch.buf = vec![0.0; (w * h) as usize];
+        scratch.buf[6 * w as usize..7 * w as usize].fill(0.6);
+        scratch.sdf(w, h, pad);
+        assert!((to_d(scratch.full_d2[(6 * w + 6) as usize]) - 0.4).abs() < 1e-5);
+        assert!((to_d(scratch.full_d2[(7 * w + 6) as usize]) - 1.4).abs() < 1e-5);
+        assert!((to_d(scratch.full_d2[(8 * w + 6) as usize]) - 2.4).abs() < 1e-5);
+
+        // 4. Empty tile and degenerate dimensions produce zeros without panicking.
+        scratch.buf = vec![0.0; (w * h) as usize];
+        scratch.sdf(w, h, pad);
+        assert!(scratch.full_d2[..(w * h) as usize].iter().all(|&u| u == 0.0));
+        scratch.sdf(0, 0, pad);
+        scratch.sdf(w, h, 0);
+    }
 }
 
+#[cfg(test)]
 mod halo_count {
     /// A halo written into the atlas counts as rasterized, as `TextCounts::rasterized` says (it
     /// was uploaded without being counted); one already kept does not count again.
@@ -1313,5 +1976,109 @@ mod halo_count {
         assert_eq!(t.stats_rasterized, before + 1, "the halo");
         assert!(t.halo_slot(s.fam, s.face, s.id, q, 0, 4, super::Halo::Glow).is_some());
         assert_eq!(t.stats_rasterized, before + 1, "kept: nothing rasterized again");
+    }
+
+    /// Animating radius continuously across `[1.0, 10.0]` for both `Glow` and `Outline` shares
+    /// one single SDF tile in the atlas while trimming `sub_uv` to each radius's active margin.
+    #[test]
+    fn continuous_glow_and_outline_share_one_sdf_tile() {
+        let Some(dir) = std::env::var_os("NOVA_FONTS_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: NOVA_FONTS_DIR not set");
+            return;
+        };
+        if !dir.join("NotoSans-VF.ttf").is_file() {
+            eprintln!("skipped: no bundled fonts");
+            return;
+        }
+        let mut t = super::Text::new();
+        t.families = super::load_bundled(&dir);
+        let st = super::TextStyle { size: 24.0, line: 32.0, weight: 400 };
+        let p = t.layout("A", &st, 0, 0, super::Align::Start);
+        let s = p.src[0];
+        let (_, phase) = super::pen_cell(s.pen);
+        let clip = super::Rect::new(0, 0, 1024, 1024);
+        let before = t.stats_rasterized;
+        let mut out = Vec::new();
+        let mut first_w = None;
+        let mut last_w = None;
+        for step in 2..=20 {
+            let r = step as f32 * 0.5;
+            let units = crate::style::Units {
+                chars: std::iter::once(0..1).collect(),
+                fx: vec![crate::style::UnitFx {
+                    glow: r,
+                    glow_fg: [1.0; 4],
+                    outline: r,
+                    outline_fg: [1.0; 4],
+                    ..Default::default()
+                }],
+            };
+            out.clear();
+            t.prims_units(&p, 64, 64, [1.0; 4], None, &units, (0.0, [0.0; 2]), 1.0, clip, &mut out);
+            assert!(out.len() >= 3, "expected glow, outline, and glyph prims");
+            match out[0] {
+                super::Prim::GlyphXf { uv, mode: super::GlyphMode::Glow { radius, pad }, .. } => {
+                    assert_eq!((radius, pad), (r, 12.0));
+                    first_w.get_or_insert(uv.w);
+                    last_w = Some(uv.w);
+                }
+                other => panic!("expected Glow GlyphXf first, got {other:?}"),
+            }
+            match out[1] {
+                super::Prim::GlyphXf { mode: super::GlyphMode::Outline { radius, pad }, .. } => {
+                    assert_eq!((radius, pad), (r, 12.0));
+                }
+                other => panic!("expected Outline GlyphXf second, got {other:?}"),
+            }
+        }
+        assert!(first_w.unwrap() < last_w.unwrap(), "sub_uv should trim overdraw for smaller radii");
+        assert!(t.halo_slot(s.fam, s.face, s.id, p.q, phase, 8, super::Halo::Outline).is_some());
+        assert_eq!(t.stats_rasterized, before + 1, "all radii and both halo modes must share 1 SDF tile");
+    }
+}
+
+#[cfg(test)]
+mod slug_routing {
+    /// Sweeping a mixed Latin + CJK heading from 96 px to 256 px over 200 frames routes every
+    /// glyph through Slug curves with zero A8 atlas rasterizations and zero curve uploads after
+    /// the initial frame.
+    #[test]
+    fn slug_fluid_resize_uses_zero_a8_atlas_tiles() {
+        let mut t = super::Text::new();
+        if let Some(dir) = std::env::var_os("NOVA_FONTS_DIR").map(std::path::PathBuf::from) {
+            if dir.join("NotoSans-VF.ttf").is_file() {
+                let bundled = super::load_bundled(&dir);
+                if !bundled.is_empty() {
+                    t.families = bundled;
+                }
+            }
+        }
+        let heading = "NovaUI 拂晓 — Fluid Display Heading 2026";
+        let clip = super::Rect::new(0, 0, 16384, 4096);
+        let mut out = Vec::new();
+        for f in 0..200u32 {
+            let size = 96.0 + 160.0 * f as f32 / 199.0;
+            let st = super::TextStyle { size, line: size * 1.25, weight: 700 };
+            let p = t.layout(heading, &st, 0, 0, super::Align::Start);
+            assert!(p.glyphs.is_empty(), "frame {f}: large text must not allocate A8 glyph tiles");
+            assert_eq!(p.pages, 0, "frame {f}: large text must not reference A8 atlas pages");
+            out.clear();
+            t.prims_para(&p, 0, 0, [1.0; 4], None, clip, &mut out);
+            assert!(
+                !out.is_empty() && out.iter().all(|pr| matches!(pr, super::Prim::Slug { .. })),
+                "frame {f}: expected Prim::Slug primitives, got {}",
+                out.len()
+            );
+            let dirty = t.slug.take_dirty();
+            if f == 0 {
+                assert!(dirty.is_some(), "frame 0 must mark Slug curve data dirty for upload");
+            } else {
+                assert!(dirty.is_none(), "frame {f}: fluid resize must not re-upload Slug curve data");
+            }
+            assert!(!t.has_uploads(), "frame {f}: no A8 or Slug uploads should remain pending");
+            t.between_frames();
+        }
+        assert_eq!(t.stats_rasterized, 0, "fluid resize >= 96 px must use zero A8 atlas tiles");
+        assert!(t.slug.entry_count() > 0, "Slug atlas must cache the heading glyphs");
     }
 }

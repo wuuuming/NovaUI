@@ -23,7 +23,8 @@ app (implements App)            init · event(ui, Event) · after_layout · nc_h
          ├─ text.rs (+text/)    fonts, fallback, line layout, glyph atlas (also icons and paths)
          │   └─ text/shape.rs   runs by face, script and bidi level; harfrust shaping; breaks
          ├─ image/              ImageHandle interning, decode, resample, effects
-         └─ render/             Backend trait; batch.rs (shared GPU encoding)
+         └─ render/             Backend trait; batch.rs (shared GPU ubershader & Early-Z encoding);
+             │                  slug.rs (band-accelerated quadratic Bézier curve table & CPU evaluator)
              ├─ d3d11.rs        Windows (DirectComposition or swap chain; image maker thread;
              │                  d3d11/timing.rs: GPU time per frame for the trace)
              ├─ vulkan.rs       Linux (Wayland, X11); not built for Windows; image maker thread
@@ -101,9 +102,13 @@ it (`IMAGE_KEEP`).
 
 **Text**: `Content::Text` → the string shaped once per weight (`Text::shaped`: runs, glyphs in
 ems, break opportunities) → layout measures through `Text::measure` (no atlas) → `paint` calls
-`Text::layout` (cached by `Key`; lines broken, each line's runs in visual order) → glyphs
-rasterised into the 2048² atlas, 16 pages of 128 rows, least-recently-used page evicted;
-elements on an evicted page repaint (`take_stale`); a full reset when nothing can be evicted.
+`Text::layout` (or `Text::layout_balanced` for balanced multi-line wrapping; cached by `Key`; lines
+broken, each line's runs in visual order) → glyphs below 96 px (and static vector shapes up to
+256 px) rasterised into the 2048² A8 atlas (16 pages of 128 rows, LRU page eviction, single-tile
+AA-EDT SDF halos for glow/outline); display glyphs ≥ 96 px, zoomed units ≥ 48 px, and oversized
+vector paths > 256 px rendered resolution-independently from quadratic Bézier curves in `SlugAtlas`
+(1024×256 `RGBA32F` curve/band table); elements on an evicted page repaint (`take_stale`); a full
+reset when nothing can be evicted.
 
 ## 3. Modules
 
@@ -122,21 +127,21 @@ elements on an evicted page repaint (`take_stale`); a full reset when nothing ca
 | `element.rs` | `Tree`, `Id`, `El`, `State`, `Listen`, `FrameStats`; the tree's storage and structure, accessibility tracking, images' lifetimes, the window's size |
 | `element/setters.rs` | what an app writes to an element (layout, look, content, state, what it listens for), each flagging only what must be redone |
 | `element/motion.rs` | tweens started, turned and stopped; entrances and exits; each frame's step |
-| `element/frame.rs` | deadlines, damage, layout, positions, groups, layers, display lists, and the frame driver (`Tree::frame`) |
+| `element/frame.rs` | deadlines, damage, layout (with subtree relayout boundaries), positions, groups, layers, display lists with 4-ary BVH culling, and the frame driver (`Tree::frame`) |
 | `element/hit.rs` | hit tests, ancestors |
 | `style.rs` | `Layout`, `Visual`, `Content` and its parts, `Material`, `Shadow`, `Cursor`, `Units` |
 | `geom.rs` | `Rect`, `Color`, `Damage`, `erf` |
 | `anim.rs` | `Prop`, `Ease`, `Tween` (an eased value of time), `Glide` + `GlideSkin` (a scroll offset's motion: glided to, wheeled, panned, flung), `Then`, `Pose`, `Anim` (an element's tween) |
-| `dsl.rs` | `Val`, `Sheet`, `Doc` (elements built, bindings, `let`s and latches, tweens, fragments adopted) |
+| `dsl.rs` | `Val`, `Sheet`, `Doc` (elements built, bindings, compiled `DeclPlan`, `let`s and latches, tweens, fragments adopted) |
 | `dsl/parse.rs` | lexer, parser, components' expansion, `Profile`/`parse_fragment` |
-| `dsl/eval.rs` | expressions (`Eval`, `Cond`, the math functions) |
+| `dsl/eval.rs` | compiled register bytecode expressions (`CompiledEx`, `Eval`, `Cond`, the math functions) |
 | `dsl/apply.rs` | the property table (`apply`) and what it resolves against the sheet's tokens (colours, numbers, lengths, type, shadows) |
 | `dsl/units.rs` | per-unit text programs (registers resolved at mount, segmentation kept until the text or timing changes, results written into the text's `Units`) |
 | `dsl/reload.rs` | debug builds: `Doc::watch`, live reload (each build made again aside from the old and the new sheet, merged three ways into the live elements) |
 | `dev.rs` | debug builds: element labels and last damage (`TreeDev`), the inspector (F12) and the reload banner (`Dev`) |
 | `text.rs` | `Text` (the cache of shaped texts and paragraphs), styles, measure, glyph primitives, icon and path marks |
 | `text/fonts.rs` | font loading (bundle, `NOVAUI_FONTS`, the system's by family name), fallback order (per grapheme cluster), `FontMetrics` |
-| `text/layout.rs` | line breaking and layout in visual order, carets |
+| `text/layout.rs` | greedy and optimal balanced line breaking, layout in visual order, carets |
 | `text/atlas.rs` | the glyph atlas (pages, slots, eviction) |
 | `text/shape.rs` | `Shaper` (harfrust plans per face, script, direction), `Shaped` (glyphs in ems, runs, clusters with UAX #14 break opportunities, paragraphs' levels), bidi levels (UAX #9), `visual` (a line's runs in visual order, L2) |
 | `font_scan.rs` | system font enumeration by name tables (`system_fonts`); OS/2 coverage hints for the fallback chain; Linux font directories |
@@ -147,12 +152,13 @@ elements on an evicted page repaint (`take_stale`); a full reset when nothing ca
 | `image/gainmap.rs` | gain-map JPEG (Ultra HDR): find the gain map and its `hdrgm` metadata, the HDR rendition for a headroom, half floats |
 | `theme.rs` | `Theme` tokens; `winui_dark`, `material3_dark`/`light`; process-global `install`/`current` |
 | `i18n.rs` | `Strings`: tables per locale, fallback, `{name}` arguments, prefixes for plugins |
-| `widgets/` | `Flyout` + `Place` (placement, enter/exit, scroll), `VirtualList` (rows by place, reused; a carried place and rows giving way), `Scroller` (what scrolls one thing: its `Glide`, its rail, and what a wheel, a finger and the rail do to them) and `Scrollbar` (the rail's mechanics, its expansion a `Tween`), `TextEdit` (`text_field.rs`), `switch`, `qr` |
+| `widgets/` | `Flyout` + `Place` (placement, enter/exit, scroll), `VirtualList` (fixed-pitch and Fenwick-tree variable-height rows by place, reused; a carried place and rows giving way), `Scroller` (what scrolls one thing: its `Glide`, its rail, and what a wheel, a finger and the rail do to them) and `Scrollbar` (the rail's mechanics, its expansion a `Tween`), `TextEdit` (`text_field.rs`), `switch`, `qr` |
 | `trace.rs` | `NOVAUI_TRACE` per-second and per-turn lines, stall count, GPU time per frame (`Backend::gpu_frames`), counting allocator |
 | `audit.rs` | `contract!` checks, on in debug or with `NOVAUI_AUDIT=1` |
 | `error.rs` | `Error` (`Parse`, `Platform`) |
-| `render/primitive.rs` | `Prim`, `Draw`, `Target`, `Backend` trait, Kawase sizes |
-| `render/batch.rs` | the renderer's shader as built (`HLSL`, `spirv`), instance encoding shared by D3D11 and Vulkan |
+| `render/primitive.rs` | `Prim` (including `Slug` and `GlyphMode`), `Draw`, `Target`, `Backend` trait, Kawase sizes |
+| `render/batch.rs` | the renderer's shader as built (`HLSL`, `spirv`), ubershader & painter's-order Early-Z instance encoding shared by D3D11 and Vulkan |
+| `render/slug.rs` | `SlugAtlas` (`RGBA32F` curve/band table), outline-to-quadratic conversion, and CPU reference evaluator |
 | `render/d3d11.rs`, `vulkan.rs`, `software.rs` | the three backends |
 | `platform/mod.rs` | `Window` and its requests, `Options`, `Bounds` (an ordinary window's kept place and size), `run` (Linux: Wayland, else X11); `OverlayOptions`, `Place`, `run_overlay`, `spawn_overlay` |
 | `platform/win32.rs` (+`win32_vblank.rs`, `window_state.rs`) | Win32 host, file dialogs, clipboard, locale; working-set trims (spec §7.0a) |

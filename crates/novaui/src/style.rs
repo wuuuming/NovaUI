@@ -582,4 +582,18 @@ impl Layout {
             ..Default::default()
         }
     }
+
+    /// Taffy style with outer dimensions pinned to `(w, h)` for isolated subtree relayout at a
+    /// containment boundary, preserving direction, wrap, padding, gap, margin and alignment.
+    pub(crate) fn to_taffy_fixed(self, w: f32, h: f32) -> taffy::Style {
+        let mut st = self.to_taffy();
+        st.size = taffy::geometry::Size {
+            width: taffy::style::Dimension::length(w),
+            height: taffy::style::Dimension::length(h),
+        };
+        st.min_size = taffy::geometry::Size::auto();
+        st.max_size = taffy::geometry::Size::auto();
+        st.aspect_ratio = None;
+        st
+    }
 }

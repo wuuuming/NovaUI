@@ -36,15 +36,111 @@ impl Tree {
         self.damage.add(Rect::new(0, 0, self.w, self.h));
     }
 
-    /// Layout inputs of `i` changed: it is laid out again.
-    pub(super) fn touch(&mut self, i: u32) {
+    /// Advances `path_gen`, resetting `on_path` on 32-bit wrap so generation `0` is never active.
+    pub(super) fn bump_path_gen(&mut self) -> u32 {
+        self.path_gen = self.path_gen.wrapping_add(1);
+        if self.path_gen == 0 {
+            self.on_path.fill(0);
+            self.path_gen = 1;
+        }
+        self.path_gen
+    }
+
+    /// Whether element `i` can isolate layout changes strictly inside its subtree.
+    ///
+    /// A node is a relayout boundary when its outer dimensions and parent-relative location are
+    /// fully determined by its own style and its parent's layout, so changes inside `i` cannot
+    /// change `i`'s box, its parent, or any sibling.
+    fn is_relayout_boundary(&self, i: u32) -> bool {
+        if i == self.root.idx {
+            return false;
+        }
+        let e = &self.els[i as usize];
+        if !e.alive
+            || e.pkey.is_none()
+            || e.layout.display == Display::None
+            || !e.definite_w
+            || !e.definite_h
+            || e.in_baseline
+            || e.layout.aspect.is_some()
+            || !e.size.0.is_finite()
+            || !e.size.1.is_finite()
+            || e.size.0 <= 0.0
+            || e.size.1 <= 0.0
+        {
+            return false;
+        }
+        let margin_ok = if e.layout.position == Position::Absolute {
+            e.layout.margin.iter().all(|m| match *m {
+                Len::Auto => true,
+                Len::Px(v) => v.is_finite(),
+                Len::Pct(_) => false,
+            })
+        } else {
+            e.layout.margin.iter().all(|m| matches!(*m, Len::Px(v) if v.is_finite()))
+        };
+        if !margin_ok || !e.layout.padding.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        if e.layout.position == Position::Absolute {
+            return true;
+        }
+        let Some(p_idx) = e.parent else { return false };
+        let p = &self.els[p_idx as usize];
+        if !p.alive {
+            return false;
+        }
+        let p_row = p.layout.direction == FlexDirection::Row;
+        let e_min_main = if p_row { e.layout.min_width } else { e.layout.min_height };
+        let auto_min_safe = e.layout.shrink == 0.0 || e_min_main != Len::Auto;
+        if e.layout.basis != Len::Auto && !auto_min_safe {
+            return false;
+        }
+        !p.may_shrink_main || auto_min_safe
+    }
+
+    /// Walks upward from `cur` for the nearest relayout boundary; `None` requires full layout.
+    fn find_boundary(&self, mut cur: Option<u32>) -> Option<u32> {
+        while let Some(i) = cur {
+            if self.is_relayout_boundary(i) {
+                return Some(i);
+            }
+            cur = self.els[i as usize].parent;
+        }
+        None
+    }
+
+    /// Queues `i` for relayout, isolating it to the nearest boundary starting at `start`.
+    fn touch_at(&mut self, i: u32, start: Option<u32>) {
         self.touched.push(i);
         self.layout_dirty = true;
+        if !self.full_layout {
+            match self.find_boundary(start) {
+                Some(b) => self.sub_layouts.push(b),
+                None => self.full_layout = true,
+            }
+        }
+    }
+
+    /// Element `i`'s own layout style changed: `i` itself cannot isolate the change.
+    pub(super) fn touch_layout(&mut self, i: u32) {
+        let parent = self.els[i as usize].parent;
+        self.touch_at(i, parent);
+    }
+
+    /// Element `i`'s intrinsic content changed (its own layout style did not).
+    pub(super) fn touch_content(&mut self, i: u32) {
+        self.touch_at(i, Some(i));
+    }
+
+    /// Element `p`'s child list changed: `p` itself absorbs the change when it is a boundary.
+    pub(super) fn touch_children(&mut self, p: u32) {
+        self.touch_at(p, Some(p));
     }
 
     /// The children of `p` changed: the tree's structure moved, and `p` is laid out again.
     pub(super) fn children_changed(&mut self, p: u32) {
-        self.touch(p);
+        self.touch_children(p);
         self.access_touch(p);
         self.structure = true;
     }
@@ -174,11 +270,10 @@ impl Tree {
         }
     }
 
-    pub(super) fn run_layout(&mut self) {
-        let (w, h, s) = (self.w as f32 / self.scale, self.h as f32 / self.scale, self.scale);
+    fn compute_taffy_at(&mut self, root: NodeId, w: f32, h: f32) {
+        let s = self.scale;
         let els = &self.els;
         let text = &mut self.text;
-        let root = self.els[self.root.idx as usize].node;
         taffy_ok(self.taffy.compute_layout_with_measure(
             root,
             taffy::Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) },
@@ -233,9 +328,199 @@ impl Tree {
                 )
             },
         ));
+    }
+
+    pub(super) fn run_layout(&mut self) {
+        for b in self.sub_loc_nodes.drain(..) {
+            if let Some(e) = self.els.get_mut(b as usize) {
+                e.loc_override = false;
+                e.loc_tracked = false;
+            }
+        }
+        let (w, h) = (self.w as f32 / self.scale, self.h as f32 / self.scale);
+        let root = self.els[self.root.idx as usize].node;
+        self.compute_taffy_at(root, w, h);
         self.stats.layout_runs += 1;
         self.layout_version += 1;
         self.geometry_version += 1;
+    }
+
+    /// Runs Taffy layout strictly on relayout boundary `b`, pinning its outer size to its
+    /// parent-assigned `(old_w, old_h)` and restoring its true style immediately after.
+    /// Returns `true` when self-verification confirms the outer size did not change.
+    fn run_sub_layout(&mut self, b: u32) -> bool {
+        let (node, old_w, old_h, orig_layout) = {
+            let e = &self.els[b as usize];
+            (e.node, e.size.0, e.size.1, e.layout)
+        };
+        if !old_w.is_finite() || !old_h.is_finite() || old_w <= 0.0 || old_h <= 0.0 {
+            return false;
+        }
+        let style_exact = orig_layout.width == Len::Px(old_w)
+            && orig_layout.height == Len::Px(old_h)
+            && orig_layout.min_width == Len::Auto
+            && orig_layout.min_height == Len::Auto
+            && orig_layout.max_width == Len::Auto
+            && orig_layout.max_height == Len::Auto
+            && orig_layout.aspect.is_none();
+        if !style_exact {
+            taffy_ok(self.taffy.set_style(node, orig_layout.to_taffy_fixed(old_w, old_h)));
+        }
+        self.compute_taffy_at(node, old_w, old_h);
+        let new_size = self.taffy.layout(node).map(|l| (l.size.width, l.size.height));
+        // Restore `b`'s real style immediately. `set_style` clears only caches (`mark_dirty`);
+        // `unrounded_layout` on `b` and its descendants remains intact for positioning.
+        if !style_exact {
+            taffy_ok(self.taffy.set_style(node, orig_layout.to_taffy()));
+        }
+        // `compute_layout_with_measure` resets `b`'s `location` to `(0, 0)`; preserve `b.lay_loc`
+        // until an ancestor layout refreshes `b`'s Taffy location.
+        let e = &mut self.els[b as usize];
+        e.loc_override = true;
+        if !e.loc_tracked {
+            e.loc_tracked = true;
+            self.sub_loc_nodes.push(b);
+        }
+        matches!(
+            new_size,
+            Ok((nw, nh))
+                if nw.is_finite() && nh.is_finite() && (nw - old_w).abs() <= 1e-3 && (nh - old_h).abs() <= 1e-3
+        )
+    }
+
+    /// Attempts to resolve pending layout strictly inside queued relayout-boundary subtrees.
+    /// Returns `false` if any boundary is invalid or fails self-verification, falling back to a
+    /// full layout from `root`.
+    pub(super) fn try_sub_layouts(&mut self) -> bool {
+        let mut subs = std::mem::take(&mut self.sub_layouts);
+        subs.retain(|&b| self.els.get(b as usize).is_some_and(|e| e.alive));
+        if subs.is_empty() {
+            self.sub_layouts = subs;
+            return false;
+        }
+        if subs.len() > 1 {
+            subs.sort_unstable();
+            subs.dedup();
+        }
+        let mark_gen = if subs.len() > 1 || !self.pos_dirty.is_empty() {
+            let g = self.bump_path_gen();
+            if self.on_path.len() < self.els.len() {
+                self.on_path.resize(self.els.len(), 0);
+            }
+            for &b in &subs {
+                self.on_path[b as usize] = g;
+            }
+            g
+        } else {
+            0
+        };
+        if subs.len() > 1 {
+            let els = &self.els;
+            let on_path = &self.on_path;
+            subs.retain(|&b| {
+                let mut cur = els[b as usize].parent;
+                while let Some(p) = cur {
+                    if on_path[p as usize] == mark_gen {
+                        return false;
+                    }
+                    cur = els[p as usize].parent;
+                }
+                true
+            });
+        }
+        if subs.is_empty() || !subs.iter().all(|&b| self.is_relayout_boundary(b)) {
+            subs.clear();
+            self.sub_layouts = subs;
+            return false;
+        }
+
+        // Position `pos_dirty` roots outside every queued boundary first so any ancestor `kid`
+        // context is current before subtree positioning; keep interior ones for `on_path`.
+        if !self.pos_dirty.is_empty() {
+            let mut outside = std::mem::take(&mut self.pos_outside);
+            outside.clear();
+            let els = &self.els;
+            let on_path = &self.on_path;
+            self.pos_dirty.retain(|&r| {
+                if !els.get(r as usize).is_some_and(|e| e.alive) {
+                    return false;
+                }
+                let mut cur = Some(r);
+                while let Some(i) = cur {
+                    if on_path[i as usize] == mark_gen {
+                        return true;
+                    }
+                    cur = els[i as usize].parent;
+                }
+                outside.push(r);
+                false
+            });
+            if !outside.is_empty() {
+                outside.sort_unstable();
+                outside.dedup();
+                self.bump_path_gen();
+                for &r in &outside {
+                    if self.els[r as usize].alive {
+                        self.position_inner(r, false);
+                    }
+                }
+                outside.clear();
+            }
+            self.pos_outside = outside;
+        }
+
+        let mut all_ok = true;
+        for &b in &subs {
+            if !self.run_sub_layout(b) {
+                all_ok = false;
+                break;
+            }
+        }
+        if !all_ok {
+            for &b in &subs {
+                if self.els[b as usize].alive {
+                    let node = self.els[b as usize].node;
+                    taffy_ok(self.taffy.mark_dirty(node));
+                }
+            }
+            subs.clear();
+            self.sub_layouts = subs;
+            return false;
+        }
+
+        self.stats.layout_runs += 1;
+        self.layout_version += 1;
+        self.geometry_version += 1;
+
+        let gen = self.bump_path_gen();
+        if self.on_path.len() < self.els.len() {
+            self.on_path.resize(self.els.len(), 0);
+        }
+        // Stamp boundaries first so upward walks from `touched` / `pos_dirty` stop at the boundary.
+        for &b in &subs {
+            self.on_path[b as usize] = gen;
+        }
+        let n = self.touched.len();
+        for k in 0..n + self.pos_dirty.len() {
+            let mut i = if k < n { self.touched[k] } else { self.pos_dirty[k - n] };
+            if !self.els.get(i as usize).is_some_and(|e| e.alive) {
+                continue;
+            }
+            while (i as usize) < self.on_path.len() && self.on_path[i as usize] != gen {
+                self.on_path[i as usize] = gen;
+                match self.els[i as usize].parent {
+                    Some(p) => i = p,
+                    None => break,
+                }
+            }
+        }
+        for &b in &subs {
+            self.position_inner(b, true);
+        }
+        self.bump_path_gen();
+        subs.clear();
+        self.sub_layouts = subs;
+        true
     }
 
     /// A new empty draw list (one kept from an earlier rebuild when there is one).
@@ -243,15 +528,18 @@ impl Tree {
         if self.n_lists == self.lists.len() {
             self.lists.push(List::default());
         }
-        self.lists[self.n_lists].items.clear();
+        let l = &mut self.lists[self.n_lists];
+        l.items.clear();
+        l.parent_list = NONE;
+        l.parent_slot = 0;
         self.n_lists += 1;
         (self.n_lists - 1) as u32
     }
 
     /// The draw list element `i` owns (the canvas's for the root).
-    fn list_of(&self, i: u32) -> Option<usize> {
+    pub(super) fn list_of(&self, i: u32) -> Option<usize> {
         let l = self.els[i as usize].own;
-        (l != NONE).then_some(l as usize)
+        (l != NONE && (l as usize) < self.n_lists).then_some(l as usize)
     }
 
     pub(super) fn rebuild_lists(&mut self) {
@@ -311,11 +599,15 @@ impl Tree {
             }
             // What the children's items go into.
             let (kids_list, own_lg, own_g) = if promoted {
+                self.lists[own as usize].parent_list = list;
+                self.lists[own as usize].parent_slot = at;
                 self.lists[list as usize].items.push(Item::Layer(i));
                 self.lists[own as usize].items.push(Item::El(i));
                 seen_layers.push((i, depth + 1));
                 (own, NONE, g)
             } else if group {
+                self.lists[own as usize].parent_list = list;
+                self.lists[own as usize].parent_slot = at + 1;
                 let l = &mut self.lists[list as usize].items;
                 l.push(Item::El(i));
                 l.push(Item::Group(i));
@@ -332,7 +624,7 @@ impl Tree {
         self.build_stack = stack;
         // Lists past the current ones keep their capacity, not their items.
         for l in &mut self.lists[self.n_lists..] {
-            l.items.clear();
+            l.clear_storage();
         }
         // Rastered innermost first: a layer's composite is drawn into the layer around it.
         seen_layers.sort_unstable_by_key(|&(l, d)| std::cmp::Reverse((d, l)));
@@ -351,15 +643,179 @@ impl Tree {
         }
         self.seen_layers = seen_layers;
         for l in &mut self.lists[..self.n_lists] {
-            l.chunks.clear();
-            l.chunks.resize(l.items.len().div_ceil(CHUNK), (Rect::EMPTY, true));
+            l.reset_bvh();
         }
         self.structure = false;
         self.geometry_version += 1;
     }
 
-    /// Positions the subtree at `i` given its parent's context.
+    /// Computes top-down containment metadata for `i`: `(definite_w, definite_h, in_baseline,
+    /// may_shrink_main, child_lay_flags)`.
+    fn containment_state(&self, i: u32, w: f32, h: f32, parent_flags: u8) -> (bool, bool, bool, bool, u8) {
+        let e = &self.els[i as usize];
+        let e_lay = e.layout;
+        let (def_w, def_h, in_baseline) = match e.parent {
+            None => (true, true, false),
+            Some(p_idx) => {
+                let p_lay = self.els[p_idx as usize].layout;
+                let p_def_w = parent_flags & LAY_DEF_W != 0;
+                let p_def_h = parent_flags & LAY_DEF_H != 0;
+                let p_base = parent_flags & LAY_BASELINE != 0;
+                let px_ok = |l: Len| matches!(l, Len::Px(v) if v.is_finite());
+                let pct_ok = |l: Len| matches!(l, Len::Pct(v) if v.is_finite());
+                let inset_ok = |l: Len| matches!(l, Len::Px(v) | Len::Pct(v) if v.is_finite());
+                if e_lay.position == Position::Absolute {
+                    let dw = px_ok(e_lay.width)
+                        || (pct_ok(e_lay.width) && p_def_w)
+                        || (inset_ok(e_lay.inset[side::LEFT]) && inset_ok(e_lay.inset[side::RIGHT]));
+                    let dh = px_ok(e_lay.height)
+                        || (pct_ok(e_lay.height) && p_def_h)
+                        || (inset_ok(e_lay.inset[side::TOP]) && inset_ok(e_lay.inset[side::BOTTOM]));
+                    (dw, dh, false)
+                } else {
+                    let p_row = p_lay.direction == FlexDirection::Row;
+                    let align = e_lay.align_self.or(p_lay.align_items).unwrap_or(AlignItems::Stretch);
+                    let stretch_w = !p_row
+                        && !p_lay.wrap
+                        && p_def_w
+                        && e_lay.width == Len::Auto
+                        && align == AlignItems::Stretch
+                        && e_lay.margin[side::LEFT] != Len::Auto
+                        && e_lay.margin[side::RIGHT] != Len::Auto;
+                    let stretch_h = p_row
+                        && !p_lay.wrap
+                        && p_def_h
+                        && e_lay.height == Len::Auto
+                        && align == AlignItems::Stretch
+                        && e_lay.margin[side::TOP] != Len::Auto
+                        && e_lay.margin[side::BOTTOM] != Len::Auto;
+                    let dw = px_ok(e_lay.width) || (pct_ok(e_lay.width) && p_def_w) || stretch_w;
+                    let dh = px_ok(e_lay.height) || (pct_ok(e_lay.height) && p_def_h) || stretch_h;
+                    let base = p_base
+                        || (p_row
+                            && align == AlignItems::Baseline
+                            && e_lay.margin[side::TOP] != Len::Auto
+                            && e_lay.margin[side::BOTTOM] != Len::Auto);
+                    (dw, dh, base)
+                }
+            }
+        };
+
+        let e_row = e_lay.direction == FlexDirection::Row;
+        let rel = e_lay.position == Position::Relative;
+        let anc_shrink_w = rel && (parent_flags & LAY_SHRINK_W != 0);
+        let anc_shrink_h = rel && (parent_flags & LAY_SHRINK_H != 0);
+        let main_constrained = if e_row {
+            def_w || e_lay.max_width != Len::Auto || anc_shrink_w
+        } else {
+            def_h || e_lay.max_height != Len::Auto || anc_shrink_h
+        };
+        let may_shrink_main = if !main_constrained || e.children.is_empty() {
+            false
+        } else if e_lay.wrap
+            || !e_lay.gap.is_finite()
+            || e_lay.gap < 0.0
+            || !w.is_finite()
+            || !h.is_finite()
+            || !e_lay.padding.iter().all(|v| v.is_finite())
+        {
+            true
+        } else {
+            let e_def_main = if e_row { def_w } else { def_h };
+            let pad_main = if e_row {
+                e_lay.padding[side::LEFT] + e_lay.padding[side::RIGHT]
+            } else {
+                e_lay.padding[side::TOP] + e_lay.padding[side::BOTTOM]
+            };
+            let inner_main = ((if e_row { w } else { h }) - pad_main).max(0.0);
+            let mut sum_outer = 0.0f32;
+            let mut flow_count = 0usize;
+            let mut all_unshrunk = true;
+            for &k in &e.children {
+                let ke = &self.els[k as usize];
+                if !ke.alive || ke.layout.display == Display::None || ke.layout.position == Position::Absolute {
+                    continue;
+                }
+                flow_count += 1;
+                let (k_size, k_margin) = self
+                    .taffy
+                    .layout(ke.node)
+                    .map(|l| {
+                        if e_row {
+                            (l.size.width, l.margin.left + l.margin.right)
+                        } else {
+                            (l.size.height, l.margin.top + l.margin.bottom)
+                        }
+                    })
+                    .unwrap_or((0.0, 0.0));
+                sum_outer += k_size + k_margin;
+                if all_unshrunk && ke.layout.shrink > 0.0 {
+                    let (k_main, k_min, k_max, k_pad) = if e_row {
+                        (
+                            ke.layout.width,
+                            ke.layout.min_width,
+                            ke.layout.max_width,
+                            ke.layout.padding[side::LEFT] + ke.layout.padding[side::RIGHT],
+                        )
+                    } else {
+                        (
+                            ke.layout.height,
+                            ke.layout.min_height,
+                            ke.layout.max_height,
+                            ke.layout.padding[side::TOP] + ke.layout.padding[side::BOTTOM],
+                        )
+                    };
+                    let known_basis = if ke.layout.basis == Len::Auto && ke.layout.aspect.is_none() && k_pad.is_finite()
+                    {
+                        match k_main {
+                            Len::Px(v) if v.is_finite() => Some(v),
+                            Len::Pct(p) if e_def_main && p.is_finite() => Some(inner_main * (p / 100.0)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let unshrunk = match known_basis {
+                        Some(v) if k_max == Len::Auto => {
+                            let floor = match k_min {
+                                Len::Auto => Some(v.max(k_pad)),
+                                Len::Px(m) if m.is_finite() => Some(v.max(m).max(k_pad)),
+                                Len::Pct(p) if e_def_main && p.is_finite() => {
+                                    Some(v.max(inner_main * (p / 100.0)).max(k_pad))
+                                }
+                                _ => None,
+                            };
+                            floor.is_some_and(|f| k_size >= f - 1e-3)
+                        }
+                        _ => false,
+                    };
+                    if !unshrunk {
+                        all_unshrunk = false;
+                    }
+                }
+            }
+            let gaps = if flow_count > 1 { e_lay.gap * (flow_count - 1) as f32 } else { 0.0 };
+            let total_outer = sum_outer + gaps;
+            let provably_unshrunk =
+                total_outer < inner_main - 1e-3 || (all_unshrunk && total_outer <= inner_main + 1e-3);
+            !provably_unshrunk
+        };
+        let shrink_kids_w = if e_row { may_shrink_main } else { anc_shrink_w && !def_w };
+        let shrink_kids_h = if !e_row { may_shrink_main } else { anc_shrink_h && !def_h };
+        let child_flags = (if def_w { LAY_DEF_W } else { 0 })
+            | (if def_h { LAY_DEF_H } else { 0 })
+            | (if in_baseline { LAY_BASELINE } else { 0 })
+            | (if shrink_kids_w { LAY_SHRINK_W } else { 0 })
+            | (if shrink_kids_h { LAY_SHRINK_H } else { 0 });
+        (def_w, def_h, in_baseline, may_shrink_main, child_flags)
+    }
+
+    /// Positions the subtree at `start` given its parent's context.
     pub(super) fn position(&mut self, start: u32) {
+        self.position_inner(start, false);
+    }
+
+    fn position_inner(&mut self, start: u32, from_sub_layout: bool) {
         // Context of `start` from its parent.
         let s = self.scale;
         let ctx = match self.els[start as usize].parent {
@@ -371,11 +827,14 @@ impl Tree {
         stack.push((start, ctx));
         while let Some((i, c)) = stack.pop() {
             let node = self.els[i as usize].node;
-            let lay = self
+            let use_saved_loc = if from_sub_layout { i == start } else { self.els[i as usize].loc_override };
+            let tlay = self
                 .taffy
                 .layout(node)
                 .map(|l| (l.location.x, l.location.y, l.size.width, l.size.height))
                 .unwrap_or_default();
+            let (lx, ly) = if use_saved_loc { self.els[i as usize].lay_loc } else { (tlay.0, tlay.1) };
+            let lay = (lx, ly, tlay.2, tlay.3);
             let key = PosKey { c, lay };
             // Same context, same box, nothing changed under it: the subtree stands as it was.
             if i != start
@@ -383,11 +842,29 @@ impl Tree {
                 && !self.walk_all
                 && self.on_path.get(i as usize).is_none_or(|&g| g != self.path_gen)
             {
+                if from_sub_layout && self.els[i as usize].loc_override {
+                    self.els[i as usize].loc_override = false;
+                }
                 continue;
             }
             self.stats.positioned += 1;
+            let (def_w, def_h, in_baseline, may_shrink_main, child_lay_flags) =
+                self.containment_state(i, lay.2, lay.3, c.lay_flags);
             let e = &mut self.els[i as usize];
             e.pkey = Some(key);
+            if !use_saved_loc {
+                e.lay_loc = (lx, ly);
+                e.loc_override = false;
+            }
+            e.definite_w = def_w;
+            e.definite_h = def_h;
+            e.in_baseline = in_baseline;
+            e.may_shrink_main = may_shrink_main;
+            let old_abs = e.abs;
+            let old_wclip = e.wclip;
+            let old_hidden = e.hidden;
+            let old_goff = e.goff;
+            let old_gwclip = e.gwclip;
             // A group moves in whole pixels, after rounding, so its content rounds as at rest.
             let group = e.group && !e.promoted;
             let (gx, gy) =
@@ -506,8 +983,14 @@ impl Tree {
                 wclip: child_wclip,
                 opacity: child_opacity,
                 hidden,
+                lay_flags: child_lay_flags,
             };
             e.kid = kid;
+            let hit_changed = e.abs != old_abs || e.wclip != old_wclip || e.hidden != old_hidden;
+            let ghit_changed = group && (e.goff != old_goff || e.gwclip != old_gwclip);
+            let hidden_changed = e.hidden != old_hidden;
+            let (slot_list, slot, comp_list, comp_slot, gslot_list, gslot) =
+                (e.slot_list, e.slot, e.comp_list, e.comp_slot, e.gslot_list, e.gslot);
             let promoted = e.promoted;
             let cg = e.cgrp;
             if pending && self.pending_text_shows(i) {
@@ -517,6 +1000,15 @@ impl Tree {
                 self.flag(i, flag);
             } else if boxed || moved.is_some() {
                 self.access_touch(i);
+            }
+            if hit_changed {
+                self.stale_at(slot_list, slot, true);
+                if promoted && hidden_changed {
+                    self.stale_at(comp_list, comp_slot, true);
+                }
+            }
+            if group && (ghit_changed || hidden_changed) {
+                self.stale_at(gslot_list, gslot, true);
             }
             if let Some((pt, r)) = comp_change {
                 self.damage_grp(cg, pt, r);
@@ -660,10 +1152,7 @@ impl Tree {
                                 clip = clip.inflate(far.ceil() as i32);
                                 self.text.prims_units(&para, pl, y, fg, sweep, &u, turn, s * v.scale, clip, &mut prims)
                             }
-                            _ => match sweep {
-                                Some(sw) => para.prims_swept(pl, y, fg, sw, clip, &mut prims),
-                                None => para.prims(pl, y, fg, clip, &mut prims),
-                            },
+                            _ => self.text.prims_para(&para, pl, y, fg, sweep, clip, &mut prims),
                         }
                         if v.underline_hover && e.hovered && para.ink_w > 0 {
                             let x0 = pl
@@ -731,6 +1220,16 @@ impl Tree {
         self.text.repage(self.els[i as usize].pages, pages);
         let e = &mut self.els[i as usize];
         e.pages = pages;
+        let added = pages & !e.page_tracked;
+        if added != 0 {
+            e.page_tracked |= added;
+            let mut m = added;
+            while m != 0 {
+                let p = m.trailing_zeros() as usize;
+                m &= m - 1;
+                self.page_els[p].push(i);
+            }
+        }
         e.prims = prims;
         e.local = local;
         e.text_pending = text_pending;
@@ -767,7 +1266,7 @@ impl Tree {
             e.text_margin = margin;
             let now_pages = std::mem::replace(&mut e.pages, kept_pages);
             self.text.repage(now_pages, kept_pages);
-            if self.text.reset || self.text.has_stale() {
+            if self.text.reset || self.text.has_stale() || self.text.slug.has_reset() {
                 // The atlas filled while recording again: tiles moved, nothing can be compared.
                 // This frame paints everything with text again.
                 self.paint();
@@ -806,21 +1305,41 @@ impl Tree {
     }
 
     fn paint(&mut self) {
+        // Atlas pages evicted for others' glyphs (or full reset): only elements holding glyphs on
+        // the affected pages are repainted.
+        let mut stale = self.text.take_stale();
         if self.text.reset {
             self.text.reset = false;
-            for i in 0..self.els.len() as u32 {
-                if self.els[i as usize].alive
-                    && matches!(self.els[i as usize].content, Content::Text(_) | Content::Icon(_) | Content::Path(_))
-                {
-                    self.flag(i, PAINT);
+            stale = u64::MAX;
+        }
+        if stale != 0 {
+            let mut m = stale;
+            while m != 0 {
+                let p = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.page_els[p].is_empty() {
+                    continue;
                 }
+                let bit = 1u64 << p;
+                let mut list = std::mem::take(&mut self.page_els[p]);
+                for i in list.drain(..) {
+                    let e = &mut self.els[i as usize];
+                    e.page_tracked &= !bit;
+                    let repaint = e.alive && e.pages & bit != 0;
+                    if repaint {
+                        self.flag(i, PAINT);
+                    }
+                }
+                self.page_els[p] = list;
             }
         }
-        // Atlas pages evicted for others' glyphs: what showed glyphs from them is painted again.
-        let stale = self.text.take_stale();
-        if stale != 0 {
+        if self.text.slug.take_reset() {
             for i in 0..self.els.len() as u32 {
-                if self.els[i as usize].alive && self.els[i as usize].pages & stale != 0 {
+                let repaint = {
+                    let e = &self.els[i as usize];
+                    e.alive && e.prims.iter().any(|p| matches!(p, Prim::Slug { .. }))
+                };
+                if repaint {
                     self.flag(i, PAINT);
                 }
             }
@@ -884,120 +1403,408 @@ impl Tree {
 
     fn stale_chunk(&mut self, i: u32, comp: bool) {
         let e = &self.els[i as usize];
-        let (l, at, g) = if comp { (e.comp_list, e.comp_slot, e.cgrp) } else { (e.slot_list, e.slot, e.lgrp) };
-        // A group's content item stands right after its own (it may start the next run).
+        let (l, at) = if comp { (e.comp_list, e.comp_slot) } else { (e.slot_list, e.slot) };
+        // A group's content item stands right after its own (it may start the next leaf).
         let content = (!comp).then_some((e.gslot_list, e.gslot));
-        self.stale_at(l, at);
+        self.stale_at(l, at, false);
         if let Some((gl, ga)) = content {
-            self.stale_at(gl, ga);
-        }
-        self.stale_group(g);
-    }
-
-    fn stale_at(&mut self, l: u32, at: u32) {
-        if let Some(c) = self.lists.get_mut(l as usize).and_then(|l| l.chunks.get_mut(at as usize / CHUNK)) {
-            c.1 = true;
+            self.stale_at(gl, ga, false);
         }
     }
 
-    /// Group `g`'s content changed: the runs holding it, out to its target's list, are stale.
-    fn stale_group(&mut self, mut g: u32) {
-        while g != NONE {
-            let (l, at, up) = {
-                let e = &self.els[g as usize];
-                (e.gslot_list, e.gslot, e.lgrp)
-            };
-            self.stale_at(l, at);
-            g = up;
-        }
-    }
-
-    /// The bounds of what list `key` paints, in its space; recomputes the runs that changed.
-    fn list_bounds(&mut self, key: u32) -> Rect {
-        let Some(li) = self.list_of(key) else { return Rect::EMPTY };
-        let list = std::mem::take(&mut self.lists[li].items);
-        let mut all = Rect::EMPTY;
-        for k in 0..self.lists[li].chunks.len() {
-            if self.lists[li].chunks[k].1 {
-                let mut b = Rect::EMPTY;
-                for it in &list[k * CHUNK..((k + 1) * CHUNK).min(list.len())] {
-                    let r = match *it {
-                        Item::El(i) => self.els[i as usize].painted,
-                        Item::Layer(i) => self.els[i as usize].comp_painted,
-                        Item::Group(g) => self.group_bounds(g),
-                    };
-                    b = b.union(&r);
-                }
-                self.lists[li].chunks[k] = (b, false);
+    /// Marks the leaf holding slot `at` in list `l` dirty and propagates up through enclosing
+    /// group/layer lists to the root. Stops early once an ancestor leaf already carries the needed
+    /// dirty state.
+    fn stale_at(&mut self, mut l: u32, mut at: u32, hit_changed: bool) {
+        while (l as usize) < self.n_lists {
+            let list = &mut self.lists[l as usize];
+            let leaf = at as usize / CHUNK;
+            if leaf >= list.leaf_dirty.len() {
+                break;
             }
-            all = all.union(&self.lists[li].chunks[k].0);
+            let already_leaf = list.leaf_dirty[leaf];
+            let already_hit = !hit_changed || list.hit_dirty;
+            if already_leaf && already_hit {
+                break;
+            }
+            if !already_leaf {
+                list.leaf_dirty[leaf] = true;
+                if !list.full_rebuild {
+                    list.dirty_leaves.push(leaf as u32);
+                }
+                list.dirty = true;
+            }
+            if hit_changed {
+                list.hit_dirty = true;
+            }
+            if list.parent_list == NONE {
+                break;
+            }
+            at = list.parent_slot;
+            l = list.parent_list;
         }
-        self.lists[li].items = list;
-        all
     }
 
-    /// What group `g`'s content paints, in the space of the list its item is in.
-    fn group_bounds(&mut self, g: u32) -> Rect {
-        if self.els[g as usize].hidden {
-            return Rect::EMPTY;
+    /// Ensures the 4-ary BVH of element `key`'s draw list is clean and returns its root bounds.
+    fn ensure_bounds(&mut self, key: u32) -> BvhBounds {
+        let Some(li) = self.list_of(key) else { return BvhBounds::default() };
+        self.ensure_bounds_list(li)
+    }
+
+    /// Recomputes only dirty leaves of list `li` and refits affected internal nodes bottom-up in
+    /// O(k log_4 N) (or linearly when most leaves are dirty).
+    pub(super) fn ensure_bounds_list(&mut self, li: usize) -> BvhBounds {
+        if li >= self.n_lists {
+            return BvhBounds::default();
         }
-        let b = self.list_bounds(g);
-        let e = &self.els[g as usize];
-        b.translate(e.goff.0, e.goff.1).intersect(&e.gclip)
+        if !self.lists[li].dirty {
+            return self.lists[li].root;
+        }
+        let n_leaves = self.lists[li].leaves.len();
+        if n_leaves == 0 {
+            let l = &mut self.lists[li];
+            l.root = BvhBounds::default();
+            l.dirty = false;
+            l.hit_dirty = false;
+            l.full_rebuild = false;
+            l.dirty_leaves.clear();
+            return BvhBounds::default();
+        }
+        let full = self.lists[li].full_rebuild || self.lists[li].dirty_leaves.len() * 4 >= n_leaves;
+        if full {
+            self.lists[li].full_rebuild = false;
+            self.lists[li].dirty_leaves.clear();
+            for leaf in 0..n_leaves {
+                if self.lists[li].leaf_dirty[leaf] {
+                    let b = self.compute_leaf_bounds(li, leaf);
+                    let l = &mut self.lists[li];
+                    l.leaves[leaf] = b;
+                    l.leaf_dirty[leaf] = false;
+                }
+            }
+            let l = &mut self.lists[li];
+            if l.n_levels == 0 {
+                l.root = l.leaves[0];
+            } else {
+                for (p, slot) in l.levels[0].iter_mut().enumerate() {
+                    let start = p * BVH_B;
+                    let end = (start + BVH_B).min(n_leaves);
+                    let mut acc = l.leaves[start];
+                    for b in &l.leaves[(start + 1)..end] {
+                        acc.union_in_place(b);
+                    }
+                    *slot = acc;
+                }
+                for lv in 1..l.n_levels {
+                    let (prev, rest) = l.levels.split_at_mut(lv);
+                    let prev = &prev[lv - 1];
+                    let prev_len = prev.len();
+                    for (p, slot) in rest[0].iter_mut().enumerate() {
+                        let start = p * BVH_B;
+                        let end = (start + BVH_B).min(prev_len);
+                        let mut acc = prev[start];
+                        for b in &prev[(start + 1)..end] {
+                            acc.union_in_place(b);
+                        }
+                        *slot = acc;
+                    }
+                }
+                l.root = l.levels[l.n_levels - 1][0];
+            }
+            l.dirty = false;
+            l.hit_dirty = false;
+            return l.root;
+        }
+
+        let mut dirty = std::mem::take(&mut self.lists[li].dirty_leaves);
+        for &leaf_u32 in &dirty {
+            let leaf = leaf_u32 as usize;
+            let b = self.compute_leaf_bounds(li, leaf);
+            let l = &mut self.lists[li];
+            l.leaves[leaf] = b;
+            l.leaf_dirty[leaf] = false;
+        }
+        let l = &mut self.lists[li];
+        if l.n_levels == 0 {
+            l.root = l.leaves[0];
+        } else {
+            let mut cur_len = n_leaves;
+            for lv in 0..l.n_levels {
+                for idx in &mut dirty {
+                    *idx /= BVH_B as u32;
+                }
+                if dirty.len() > 1 {
+                    dirty.sort_unstable();
+                    dirty.dedup();
+                }
+                if lv == 0 {
+                    let leaves = &l.leaves;
+                    let dst = &mut l.levels[0];
+                    for &p_u32 in &dirty {
+                        let p = p_u32 as usize;
+                        let start = p * BVH_B;
+                        let end = (start + BVH_B).min(cur_len);
+                        let mut acc = leaves[start];
+                        for b in &leaves[(start + 1)..end] {
+                            acc.union_in_place(b);
+                        }
+                        dst[p] = acc;
+                    }
+                } else {
+                    let (prev, rest) = l.levels.split_at_mut(lv);
+                    let prev = &prev[lv - 1];
+                    let dst = &mut rest[0];
+                    for &p_u32 in &dirty {
+                        let p = p_u32 as usize;
+                        let start = p * BVH_B;
+                        let end = (start + BVH_B).min(cur_len);
+                        let mut acc = prev[start];
+                        for b in &prev[(start + 1)..end] {
+                            acc.union_in_place(b);
+                        }
+                        dst[p] = acc;
+                    }
+                }
+                cur_len = l.levels[lv].len();
+            }
+            l.root = l.levels[l.n_levels - 1][0];
+        }
+        dirty.clear();
+        l.dirty_leaves = dirty;
+        l.dirty = false;
+        l.hit_dirty = false;
+        l.root
+    }
+
+    fn compute_leaf_bounds(&mut self, li: usize, leaf: usize) -> BvhBounds {
+        let start = leaf * CHUNK;
+        let end = (start + CHUNK).min(self.lists[li].items.len());
+        let mut b = BvhBounds::default();
+        for j in start..end {
+            let it = self.lists[li].items[j];
+            let ib = self.item_bounds(it);
+            b.union_in_place(&ib);
+        }
+        b
+    }
+
+    fn item_bounds(&mut self, it: Item) -> BvhBounds {
+        match it {
+            Item::El(i) => {
+                let e = &self.els[i as usize];
+                if !e.alive {
+                    return BvhBounds::default();
+                }
+                let paint = e.painted;
+                let hit = if e.hidden { Rect::EMPTY } else { e.abs.intersect(&e.wclip) };
+                let pending = if e.text_pending && !e.hidden {
+                    e.trect.inflate(e.text_margin).intersect(&e.tclip)
+                } else {
+                    Rect::EMPTY
+                };
+                BvhBounds { paint, hit, pending }
+            }
+            Item::Layer(i) => {
+                let e = &self.els[i as usize];
+                if !e.alive || e.hidden {
+                    return BvhBounds::default();
+                }
+                let child = self.ensure_bounds(i);
+                let e = &self.els[i as usize];
+                BvhBounds { paint: e.comp_painted, hit: child.hit, pending: Rect::EMPTY }
+            }
+            Item::Group(g) => {
+                let e = &self.els[g as usize];
+                if !e.alive || e.hidden {
+                    return BvhBounds::default();
+                }
+                let child = self.ensure_bounds(g);
+                let e = &self.els[g as usize];
+                let (dx, dy) = e.goff;
+                let paint = if child.paint.is_empty() {
+                    Rect::EMPTY
+                } else {
+                    child.paint.translate(dx, dy).intersect(&e.gclip)
+                };
+                let hit =
+                    if child.hit.is_empty() { Rect::EMPTY } else { child.hit.translate(dx, dy).intersect(&e.gwclip) };
+                let pending = if child.pending.is_empty() {
+                    Rect::EMPTY
+                } else {
+                    child.pending.translate(dx, dy).intersect(&e.gclip)
+                };
+                BvhBounds { paint, hit, pending }
+            }
+        }
     }
 
     /// Group `g` moved (or its clip changed) from `old_off` / `old_clip`: its content's old and
     /// new places are damaged, and text it had left unrecorded off its clip comes into view.
     fn group_moved(&mut self, g: u32, old_off: (i32, i32), old_clip: Rect) {
-        let b = self.list_bounds(g);
+        let b = self.ensure_bounds(g).paint;
         let e = &self.els[g as usize];
-        let (lg, tgt, off, clip) = (e.lgrp, e.tgt, e.goff, e.gclip);
-        self.damage_grp(lg, tgt, b.translate(old_off.0, old_off.1).intersect(&old_clip));
-        self.damage_grp(lg, tgt, b.translate(off.0, off.1).intersect(&clip));
-        self.stale_group(g);
+        let (lg, tgt, off, clip, gl, ga) = (e.lgrp, e.tgt, e.goff, e.gclip, e.gslot_list, e.gslot);
+        if !b.is_empty() {
+            self.damage_grp(lg, tgt, b.translate(old_off.0, old_off.1).intersect(&old_clip));
+            self.damage_grp(lg, tgt, b.translate(off.0, off.1).intersect(&clip));
+        }
+        self.stale_at(gl, ga, false);
         self.reveal_text(g);
     }
 
-    /// Records the deferred text in group `g`'s content that its clip now shows.
+    /// Records the deferred text in group `g`'s content that its clip now shows, using the 4-ary
+    /// `pending` BVH: O(1) when no text is deferred, O(log N + k) otherwise.
     fn reveal_text(&mut self, g: u32) {
+        if self.els[g as usize].hidden {
+            return;
+        }
         let Some(li) = self.list_of(g) else { return };
-        let list = std::mem::take(&mut self.lists[li].items);
-        for it in &list {
-            match *it {
-                Item::El(i) => {
-                    let e = &self.els[i as usize];
-                    if e.text_pending && !e.hidden && self.pending_text_shows(i) {
-                        self.flag(i, PAINT);
+        if self.lists[li].root.pending.is_empty() {
+            return;
+        }
+        let vis = self.group_vis(g);
+        if vis.is_empty() || !self.lists[li].root.pending.intersects(&vis) {
+            return;
+        }
+        let mut revealed = std::mem::take(&mut self.walk);
+        revealed.clear();
+        self.reveal_collect(li, vis, &mut revealed);
+        for &i in &revealed {
+            self.flag(i, PAINT);
+        }
+        revealed.clear();
+        self.walk = revealed;
+    }
+
+    fn reveal_collect(&self, li: usize, vis: Rect, out: &mut Vec<u32>) {
+        let list = &self.lists[li];
+        if list.leaves.is_empty() || !list.root.pending.intersects(&vis) {
+            return;
+        }
+        if list.n_levels == 0 {
+            self.reveal_leaf(list, 0, vis, out);
+            return;
+        }
+        let mut stack = [(0usize, 0usize); 64];
+        let mut sp = 1usize;
+        stack[0] = (list.n_levels - 1, 0);
+        while sp > 0 {
+            sp -= 1;
+            let (lv, idx) = stack[sp];
+            if lv == 0 {
+                let start = idx * BVH_B;
+                let end = (start + BVH_B).min(list.leaves.len());
+                for (offset, b) in list.leaves[start..end].iter().enumerate() {
+                    if b.pending.intersects(&vis) {
+                        self.reveal_leaf(list, start + offset, vis, out);
                     }
                 }
-                Item::Group(h) => self.reveal_text(h),
+            } else {
+                let child_lv = lv - 1;
+                let child_nodes = &list.levels[child_lv];
+                let start = idx * BVH_B;
+                let end = (start + BVH_B).min(child_nodes.len());
+                for (c, node) in child_nodes[start..end].iter().enumerate().rev() {
+                    if node.pending.intersects(&vis) && sp < stack.len() {
+                        stack[sp] = (child_lv, start + c);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn reveal_leaf(&self, list: &List, leaf: usize, vis: Rect, out: &mut Vec<u32>) {
+        let start = leaf * CHUNK;
+        let end = (start + CHUNK).min(list.items.len());
+        for &it in &list.items[start..end] {
+            match it {
+                Item::El(i) => {
+                    let e = &self.els[i as usize];
+                    if e.alive && e.text_pending && !e.hidden {
+                        let clip = e.tclip.intersect(&vis);
+                        if e.trect.inflate(e.text_margin).intersects(&clip) {
+                            out.push(i);
+                        }
+                    }
+                }
+                Item::Group(h) => {
+                    let e = &self.els[h as usize];
+                    if !e.alive || e.hidden {
+                        continue;
+                    }
+                    let hvis = vis.intersect(&e.gclip).translate(-e.goff.0, -e.goff.1);
+                    if !hvis.is_empty() {
+                        if let Some(child_li) = self.list_of(h) {
+                            self.reveal_collect(child_li, hvis, out);
+                        }
+                    }
+                }
                 Item::Layer(_) => {}
             }
         }
-        self.lists[li].items = list;
     }
 
     fn collect(&mut self, tgt: u32, region: Rect, out: &mut Vec<Draw>) {
         out.clear();
-        // Run bounds first (recomputed where an item changed since).
-        self.list_bounds(tgt);
-        self.collect_list(tgt, region, out);
+        let li = if tgt == 0 {
+            if self.n_lists == 0 {
+                return;
+            }
+            0
+        } else {
+            let Some(li) = self.list_of(tgt) else { return };
+            li
+        };
+        self.ensure_bounds_list(li);
+        self.collect_list(li, region, out);
     }
 
-    fn collect_list(&self, key: u32, region: Rect, out: &mut Vec<Draw>) {
-        let Some(li) = self.list_of(key) else { return };
-        let List { items: list, chunks } = &self.lists[li];
-        let s = self.scale;
-        let mut n = 0;
-        while n < list.len() {
-            // A run that paints nothing in the region is passed over whole.
-            if n % CHUNK == 0 && chunks.get(n / CHUNK).is_some_and(|c| !c.0.intersects(&region)) {
-                n += CHUNK;
-                continue;
+    fn collect_list(&self, li: usize, region: Rect, out: &mut Vec<Draw>) {
+        let list = &self.lists[li];
+        if list.leaves.is_empty() || !list.root.paint.intersects(&region) {
+            return;
+        }
+        if list.n_levels == 0 {
+            self.collect_leaf(list, 0, region, out);
+            return;
+        }
+        let mut stack = [(0usize, 0usize); 64];
+        let mut sp = 1usize;
+        stack[0] = (list.n_levels - 1, 0);
+        while sp > 0 {
+            sp -= 1;
+            let (lv, idx) = stack[sp];
+            if lv == 0 {
+                let start = idx * BVH_B;
+                let end = (start + BVH_B).min(list.leaves.len());
+                for (offset, b) in list.leaves[start..end].iter().enumerate() {
+                    if b.paint.intersects(&region) {
+                        self.collect_leaf(list, start + offset, region, out);
+                    }
+                }
+            } else {
+                let child_lv = lv - 1;
+                let child_nodes = &list.levels[child_lv];
+                let start = idx * BVH_B;
+                let end = (start + BVH_B).min(child_nodes.len());
+                // Push reversed so LIFO pop visits left-to-right (exact painter order).
+                for (c, node) in child_nodes[start..end].iter().enumerate().rev() {
+                    if node.paint.intersects(&region) && sp < stack.len() {
+                        stack[sp] = (child_lv, start + c);
+                        sp += 1;
+                    }
+                }
             }
-            let it = &list[n];
-            n += 1;
-            match *it {
+        }
+    }
+
+    fn collect_leaf(&self, list: &List, leaf: usize, region: Rect, out: &mut Vec<Draw>) {
+        let start = leaf * CHUNK;
+        let end = (start + CHUNK).min(list.items.len());
+        let s = self.scale;
+        for &it in &list.items[start..end] {
+            match it {
                 Item::El(i) => {
                     let e = &self.els[i as usize];
                     if e.hidden || !e.painted.intersects(&region) {
@@ -1046,7 +1853,9 @@ impl Tree {
                     }
                     let (dx, dy) = e.goff;
                     let k = out.len();
-                    self.collect_list(g, r.translate(-dx, -dy), out);
+                    if let Some(child_li) = self.list_of(g) {
+                        self.collect_list(child_li, r.translate(-dx, -dy), out);
+                    }
                     for d in &mut out[k..] {
                         d.prim = d.prim.translated(dx, dy);
                         d.clip = d.clip.translate(dx, dy);
@@ -1073,15 +1882,18 @@ impl Tree {
         if self.structure {
             self.rebuild_lists();
         }
-        if !self.resolve_layout() && !self.pos_dirty.is_empty() {
+        if !self.resolve_layout_inner() && !self.pos_dirty.is_empty() {
             let mut roots = std::mem::take(&mut self.pos_dirty);
             roots.sort_unstable();
             roots.dedup();
-            for r in roots {
+            for &r in &roots {
                 if self.els[r as usize].alive {
                     self.position(r);
                 }
             }
+            roots.clear();
+            roots.append(&mut self.pos_dirty);
+            self.pos_dirty = roots;
         }
         if self.structure {
             self.rebuild_lists();
@@ -1099,7 +1911,7 @@ impl Tree {
         // glyphs from them points at cleared tiles. Paint those again, in this same frame. A
         // page used this frame is never evicted, so this settles.
         for _ in 0..4 {
-            if !self.text.reset && !self.text.has_stale() {
+            if !self.text.reset && !self.text.has_stale() && !self.text.slug.has_reset() {
                 break;
             }
             self.paint();
@@ -1109,6 +1921,10 @@ impl Tree {
             self.audit_damage();
         }
         let t_draw = std::time::Instant::now();
+        // Keep all visible draw-list BVHs (paint, hit, pending) clean for collect() and hit().
+        if self.n_lists > 0 {
+            self.ensure_bounds_list(0);
+        }
 
         if std::mem::take(&mut self.resized) {
             be.resize(self.w, self.h);
@@ -1149,6 +1965,9 @@ impl Tree {
         for r in self.text.take_uploads() {
             be.upload_atlas(r, &self.text.atlas, crate::text::ATLAS);
             self.stats.atlas_px += r.area();
+        }
+        if let Some((y0, y1)) = self.text.slug.take_dirty() {
+            be.upload_slug(y0, y1, self.text.slug.data(), crate::render::slug::SLUG_TEX_W);
         }
         // Layers, innermost first.
         let mut scratch = std::mem::take(&mut self.scratch);

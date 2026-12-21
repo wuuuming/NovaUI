@@ -123,6 +123,20 @@ pub struct El {
     /// The positioning context this element hands its children.
     kid: Ctx,
     size: (f32, f32),
+    /// Parent-relative layout location `(location.x, location.y)` from the parent's last layout.
+    lay_loc: (f32, f32),
+    /// True while Taffy's `unrounded_layout.location` was zeroed by a subtree layout rooted here;
+    /// positioning reads `lay_loc` until an ancestor layout refreshes it.
+    loc_override: bool,
+    /// True while this slot is listed in `Tree::sub_loc_nodes` (kept across slot reuse).
+    loc_tracked: bool,
+    /// Outer dimensions are determined independently of descendants (resolved top-down).
+    definite_w: bool,
+    definite_h: bool,
+    /// This element or an ancestor participates in `AlignItems::Baseline` alignment.
+    in_baseline: bool,
+    /// This container may have shrunk a flow child along its main axis during layout.
+    may_shrink_main: bool,
     abs: Rect,
     wclip: Rect,
     tgt: u32,
@@ -176,6 +190,8 @@ pub struct El {
     text_margin: i32,
     /// The glyph atlas pages its prims show (`text::page_mask`).
     pages: u64,
+    /// Atlas page buckets (`Tree::page_els`) that currently list this slot index.
+    page_tracked: u64,
     prims: Vec<Prim>,
     local: Rect,
     painted: Rect,
@@ -305,6 +321,13 @@ pub enum TouchDrag {
     None,
 }
 
+/// Layout-containment bits propagated top-down in `Ctx::lay_flags`.
+const LAY_DEF_W: u8 = 1 << 0;
+const LAY_DEF_H: u8 = 1 << 1;
+const LAY_BASELINE: u8 = 1 << 2;
+const LAY_SHRINK_W: u8 = 1 << 3;
+const LAY_SHRINK_H: u8 = 1 << 4;
+
 /// What positioning hands an element from its parent.
 #[derive(Clone, Copy, PartialEq)]
 struct Ctx {
@@ -316,10 +339,20 @@ struct Ctx {
     wclip: Rect,
     opacity: f32,
     hidden: bool,
+    lay_flags: u8,
 }
 
-const NO_CTX: Ctx =
-    Ctx { x: 0.0, y: 0.0, origin: (0, 0), tgt: 0, tclip: Rect::EMPTY, wclip: Rect::EMPTY, opacity: 1.0, hidden: false };
+const NO_CTX: Ctx = Ctx {
+    x: 0.0,
+    y: 0.0,
+    origin: (0, 0),
+    tgt: 0,
+    tclip: Rect::EMPTY,
+    wclip: Rect::EMPTY,
+    opacity: 1.0,
+    hidden: false,
+    lay_flags: 0,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 struct PosKey {
@@ -330,8 +363,11 @@ struct PosKey {
 /// No offset group.
 const NONE: u32 = u32::MAX;
 
-/// Draw-list items per culling run.
-const CHUNK: usize = 32;
+/// Draw-list items per BVH leaf.
+const CHUNK: usize = 16;
+
+/// Branching factor of the Z-order-preserving bounding volume hierarchy.
+const BVH_B: usize = 4;
 
 /// The margin (dips) a non-clipping layer keeps around its element.
 const LAYER_PAD: f32 = 16.0;
@@ -344,14 +380,112 @@ struct Layer {
     allocated: bool,
 }
 
-/// A draw list (the canvas's, a layer's, an offset group's content) and, for each run of `CHUNK`
-/// items, the bounds of what they paint and whether that must be recomputed: collecting a damaged
-/// region skips whole runs it does not touch, so a small damage costs what is near it, not the
-/// length of the list.
-#[derive(Default)]
+/// Conservative bounding rectangles for a draw-list leaf or internal BVH node.
+/// `paint` and `pending` are in the list's target space; `hit` is in the list's offset-group space.
+#[derive(Clone, Copy, Default)]
+struct BvhBounds {
+    paint: Rect,
+    hit: Rect,
+    pending: Rect,
+}
+
+impl BvhBounds {
+    #[inline]
+    fn union_in_place(&mut self, o: &BvhBounds) {
+        self.paint = self.paint.union(&o.paint);
+        self.hit = self.hit.union(&o.hit);
+        self.pending = self.pending.union(&o.pending);
+    }
+}
+
+/// A draw list (the canvas's, a layer's, an offset group's content) with a 4-ary bounding volume
+/// hierarchy over its paint-ordered items: `collect`, `reveal_text`, and `hit`/`hits` prune whole
+/// subtrees in O(log N + k) while preserving exact paint/z-order.
 struct List {
     items: Vec<Item>,
-    chunks: Vec<(Rect, bool)>,
+    leaves: Vec<BvhBounds>,
+    leaf_dirty: Vec<bool>,
+    /// Internal pyramid levels above `leaves`, bottom-up (`levels[n_levels - 1]` has length 1).
+    levels: Vec<Vec<BvhBounds>>,
+    n_levels: usize,
+    /// Leaf indices dirtied since the last refit (deduplicated via `leaf_dirty`).
+    dirty_leaves: Vec<u32>,
+    root: BvhBounds,
+    dirty: bool,
+    hit_dirty: bool,
+    full_rebuild: bool,
+    /// Enclosing draw list and item slot (`NONE` for the canvas root list).
+    parent_list: u32,
+    parent_slot: u32,
+}
+
+impl Default for List {
+    fn default() -> Self {
+        List {
+            items: Vec::new(),
+            leaves: Vec::new(),
+            leaf_dirty: Vec::new(),
+            levels: Vec::new(),
+            n_levels: 0,
+            dirty_leaves: Vec::new(),
+            root: BvhBounds::default(),
+            dirty: false,
+            hit_dirty: false,
+            full_rebuild: false,
+            parent_list: NONE,
+            parent_slot: 0,
+        }
+    }
+}
+
+impl List {
+    /// Sizes the BVH pyramid for `self.items` and marks all leaves for an initial build.
+    fn reset_bvh(&mut self) {
+        let n_leaves = self.items.len().div_ceil(CHUNK);
+        self.leaves.clear();
+        self.leaves.resize(n_leaves, BvhBounds::default());
+        self.leaf_dirty.clear();
+        self.leaf_dirty.resize(n_leaves, true);
+        self.dirty_leaves.clear();
+        let mut cur_len = n_leaves;
+        let mut lv = 0;
+        while cur_len > 1 {
+            let next_len = cur_len.div_ceil(BVH_B);
+            if lv == self.levels.len() {
+                self.levels.push(Vec::new());
+            }
+            self.levels[lv].clear();
+            self.levels[lv].resize(next_len, BvhBounds::default());
+            cur_len = next_len;
+            lv += 1;
+        }
+        for v in &mut self.levels[lv..] {
+            v.clear();
+        }
+        self.n_levels = lv;
+        self.root = BvhBounds::default();
+        self.dirty = n_leaves > 0;
+        self.hit_dirty = n_leaves > 0;
+        self.full_rebuild = n_leaves > 0;
+    }
+
+    /// Clears contents while keeping heap capacities for the next rebuild.
+    fn clear_storage(&mut self) {
+        self.items.clear();
+        self.leaves.clear();
+        self.leaf_dirty.clear();
+        self.dirty_leaves.clear();
+        for v in &mut self.levels {
+            v.clear();
+        }
+        self.n_levels = 0;
+        self.root = BvhBounds::default();
+        self.dirty = false;
+        self.hit_dirty = false;
+        self.full_rebuild = false;
+        self.parent_list = NONE;
+        self.parent_slot = 0;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -425,6 +559,9 @@ pub struct Tree {
     /// draws none: Windows 10, X11). None while maximized or fullscreen.
     frame_stroke: Option<Color>,
     text: Text,
+    /// Per-atlas-page lists of element slots holding glyphs on that page: eviction repaints only
+    /// affected elements instead of scanning the whole tree.
+    page_els: [Vec<u32>; 64],
     layers: BTreeMap<u32, Layer>,
     /// The draw lists, by index (`El::own`, `slot_list`): the first `n_lists` are the current
     /// ones; the rest keep their capacity for the next rebuild.
@@ -433,6 +570,14 @@ pub struct Tree {
     order: Vec<u32>,
     structure: bool,
     layout_dirty: bool,
+    /// True when pending layout changes require a full layout from `root`.
+    full_layout: bool,
+    /// Relayout-boundary subtrees queued for isolated layout.
+    sub_layouts: Vec<u32>,
+    /// Elements whose `loc_override` was set by a subtree layout (drained on full layout).
+    sub_loc_nodes: Vec<u32>,
+    /// Scratch buffer for `pos_dirty` roots outside queued subtree boundaries.
+    pos_outside: Vec<u32>,
     pos_dirty: Vec<u32>,
     /// Elements whose layout inputs changed since the last layout (style, content measure,
     /// children); `touch_all` when every element's did (a rescale).
@@ -654,12 +799,17 @@ impl Tree {
             clear: rgb(0, 0, 0),
             frame_stroke: None,
             text: Text::new(),
+            page_els: std::array::from_fn(|_| Vec::new()),
             layers: BTreeMap::new(),
             lists: Vec::new(),
             n_lists: 0,
             order: Vec::new(),
             structure: true,
             layout_dirty: true,
+            full_layout: true,
+            sub_layouts: Vec::new(),
+            sub_loc_nodes: Vec::new(),
+            pos_outside: Vec::new(),
             pos_dirty: Vec::new(),
             touched: Vec::new(),
             touch_all: true,
@@ -727,7 +877,11 @@ impl Tree {
                 let gen = self.els[i as usize].gen + 1;
                 let mut prims = std::mem::take(&mut self.els[i as usize].prims);
                 prims.clear();
-                self.els[i as usize] = El { gen, prims, ..el };
+                // Keep `page_tracked` and `loc_tracked` across slot reuse so each slot appears
+                // at most once in `page_els` / `sub_loc_nodes` until drained.
+                let page_tracked = self.els[i as usize].page_tracked;
+                let loc_tracked = self.els[i as usize].loc_tracked;
+                self.els[i as usize] = El { gen, prims, page_tracked, loc_tracked, ..el };
                 i
             }
             None => {
@@ -861,8 +1015,10 @@ impl Tree {
             self.els[p as usize].children.retain(|&c| c != idx);
             let (pn, n) = (self.els[p as usize].node, self.els[idx as usize].node);
             taffy_ok(self.taffy.remove_child(pn, n));
-            self.touched.push(p);
+            self.touch_children(p);
             self.access_touch(p);
+        } else {
+            self.full_layout = true;
         }
         self.kill(idx);
     }
@@ -913,7 +1069,7 @@ impl Tree {
         self.why(p, "children removed");
         let mut kids = std::mem::take(&mut self.els[p as usize].children);
         taffy_ok(self.taffy.set_children(self.els[p as usize].node, &[]));
-        self.touched.push(p);
+        self.touch_children(p);
         self.access_touch(p);
         for &k in &kids {
             self.kill(k);
@@ -1037,6 +1193,7 @@ impl Tree {
         self.scale = scale;
         self.resized = true;
         self.layout_dirty = true;
+        self.full_layout = true;
         self.damage.add(Rect::new(0, 0, w, h));
         if rescale {
             self.touch_everything();
@@ -1047,6 +1204,7 @@ impl Tree {
     fn touch_everything(&mut self) {
         self.touch_all = true;
         self.layout_dirty = true;
+        self.full_layout = true;
         self.damage_window();
         for i in 0..self.els.len() as u32 {
             if self.els[i as usize].alive {
@@ -1117,6 +1275,14 @@ impl Tree {
     /// upload or present occurs here; work is still damage-tracked for the next frame.
     /// CPU time for an application-initiated call belongs to that application's update phase.
     pub fn resolve_layout(&mut self) -> bool {
+        let ran = self.resolve_layout_inner();
+        if ran && self.n_lists > 0 {
+            self.ensure_bounds_list(0);
+        }
+        ran
+    }
+
+    pub(super) fn resolve_layout_inner(&mut self) -> bool {
         if !self.layout_dirty {
             return false;
         }
@@ -1125,22 +1291,30 @@ impl Tree {
         if self.structure {
             self.rebuild_lists();
         }
+        if !self.full_layout && !self.touch_all && !self.sub_layouts.is_empty() {
+            if self.try_sub_layouts() {
+                self.layout_dirty = false;
+                self.touched.clear();
+                self.sub_layouts.clear();
+                self.pos_dirty.clear();
+                return true;
+            }
+            self.full_layout = true;
+        }
         self.run_layout();
         self.layout_dirty = false;
+        self.full_layout = false;
+        self.sub_layouts.clear();
         // Everything whose layout inputs changed, and its ancestors, is walked; elsewhere a
         // subtree whose context and box are as they were is skipped.
         // On the path: `on_path[i] == path_gen` (a new stamp per layout, nothing cleared).
-        self.path_gen = self.path_gen.wrapping_add(1);
-        if self.path_gen == 0 {
-            self.on_path.iter_mut().for_each(|g| *g = 0);
-            self.path_gen = 1;
-        }
+        let gen = self.bump_path_gen();
         self.walk_all = std::mem::take(&mut self.touch_all);
         if !self.walk_all {
             if self.on_path.len() < self.els.len() {
                 self.on_path.resize(self.els.len(), 0);
             }
-            let (gen, n) = (self.path_gen, self.touched.len());
+            let n = self.touched.len();
             for k in 0..n + self.pos_dirty.len() {
                 let mut i = if k < n { self.touched[k] } else { self.pos_dirty[k - n] };
                 while (i as usize) < self.on_path.len() && self.on_path[i as usize] != gen {
@@ -1155,7 +1329,7 @@ impl Tree {
         self.touched.clear();
         self.pos_dirty.clear();
         self.position(self.root.idx);
-        self.path_gen = self.path_gen.wrapping_add(1);
+        self.bump_path_gen();
         self.walk_all = false;
         true
     }
@@ -1216,6 +1390,13 @@ impl El {
             group: false,
             kid: NO_CTX,
             size: (0.0, 0.0),
+            lay_loc: (0.0, 0.0),
+            loc_override: false,
+            loc_tracked: false,
+            definite_w: false,
+            definite_h: false,
+            in_baseline: false,
+            may_shrink_main: false,
             abs: Rect::EMPTY,
             wclip: Rect::HUGE,
             tgt: 0,
@@ -1248,6 +1429,7 @@ impl El {
             draws_images: false,
             text_margin: 0,
             pages: 0,
+            page_tracked: 0,
             prims: Vec::new(),
             local: Rect::EMPTY,
             painted: Rect::EMPTY,

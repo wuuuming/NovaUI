@@ -882,11 +882,11 @@ dependencies = [
 
 [[package]]
 name = "nova-icons"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "novaui"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "novaui-shaders"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "naga",
 ]
@@ -2207,15 +2207,3 @@ dependencies = [
  "syn 3.0.6",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "media-io"
-version = "0.0.1"
-
-[[patch.unused]]
-name = "player-core"
-version = "0.0.1"
-
-[[patch.unused]]
-name = "novaplayer"
-version = "0.0.1"
