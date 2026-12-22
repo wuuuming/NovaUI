@@ -224,58 +224,155 @@ fn push_batch(
     out.push(i);
 }
 
-fn should_use_depth(clip: Rect, off: (i32, i32), seg: &[Draw]) -> bool {
-    let clip_area = clip.area();
-    if clip_area < MIN_DEPTH_OCCLUDED_AREA {
-        return false;
+use std::cell::RefCell;
+
+struct TransDraw {
+    kind: u8,
+    tex: (Tex, Tex),
+    idx: usize,
+    is_full_opaque: bool,
+    inst: Inst,
+}
+
+struct EncodeScratch {
+    opaque: Vec<(usize, Inst)>,
+    trans: Vec<TransDraw>,
+}
+
+impl EncodeScratch {
+    const fn new() -> Self {
+        Self { opaque: Vec::new(), trans: Vec::new() }
     }
-    // Only pay the depth clear + pre-pass cost when front opaque quads occlude a substantial
-    // share of earlier draws (at least 25% of the clip and >= 16k px²). Fast-scanning Prim::Quad
-    // tags first avoids computing covers for glyph runs on flat scenes without opaque panels.
-    let need_occluded = (clip_area / 4).max(MIN_DEPTH_OCCLUDED_AREA);
-    let need_prior = clip_area / 2;
-    let mut prior_box = Rect::EMPTY;
-    let mut prior_area = 0u64;
-    let mut occluded_area = 0u64;
-    let mut checked_up_to = 0usize;
-    for (pos, d) in seg.iter().enumerate() {
-        let Prim::Quad { rect, radius, square, fill, border, .. } = d.prim else { continue };
-        if !(fill[3] >= 1.0 && border <= 0.0 && radius >= 0.0) {
-            continue;
-        }
-        let b = d.cover(clip, off);
-        if b.is_empty() {
-            continue;
-        }
-        let shifted = Rect::new(rect.x + off.0, rect.y + off.1, rect.w, rect.h);
-        let inner = match opaque_cover(shifted, radius, square, fill, border, b) {
-            OpaqueCover::None => continue,
-            OpaqueCover::Full => b,
-            OpaqueCover::Inner(r) => r,
-        };
-        if inner.area() < 1024 {
-            continue;
-        }
-        for prev in &seg[checked_up_to..pos] {
-            if matches!(prev.prim, Prim::Backdrop { .. }) {
-                continue;
-            }
-            let pb = prev.cover(clip, off);
-            if !pb.is_empty() {
-                prior_box = if prior_box.is_empty() { pb } else { prior_box.union(&pb) };
-                prior_area = prior_area.saturating_add(pb.area());
-            }
-        }
-        checked_up_to = pos;
-        if !prior_box.is_empty() {
-            let hit = inner.intersect(&prior_box);
-            occluded_area = occluded_area.saturating_add(hit.area());
-            if occluded_area >= need_occluded && prior_area >= need_prior {
-                return true;
-            }
-        }
+
+    fn clear(&mut self) {
+        self.opaque.clear();
+        self.trans.clear();
     }
-    false
+}
+
+thread_local! {
+    static ENCODE_SCRATCH: RefCell<EncodeScratch> = const { RefCell::new(EncodeScratch::new()) };
+}
+
+fn encode_prim(prim: Prim, b: Rect, z: f32) -> Option<(u8, (Tex, Tex), Inst)> {
+    let none = (Tex::None, Tex::None);
+    let (kind, tex, i) = match prim {
+        Prim::Quad { rect, radius, square, fill, border, border_color } => (
+            K_UBER,
+            none,
+            Inst {
+                dst: r4(b),
+                p0: r4(rect),
+                c0: fill,
+                c1: border_color,
+                k: [radius, border, f32::from(square), 0.0],
+                meta: [UBER_QUAD, z, 0.0, 0.0],
+                ..Default::default()
+            },
+        ),
+        Prim::Shadow { rect, radius, sigma, color, cut } => (
+            K_SHADOW,
+            none,
+            Inst {
+                dst: r4(b),
+                p0: r4(rect),
+                c0: color,
+                c1: cut.map_or([0.0; 4], r4),
+                k: [radius, 0.0, shadow_sigma(sigma), if cut.is_some() { 1.0 } else { 0.0 }],
+                meta: [0.0, z, 0.0, 0.0],
+                ..Default::default()
+            },
+        ),
+        Prim::Backdrop { .. } => return None,
+        Prim::Glyph { x, y, uv, color } => (
+            K_UBER,
+            none,
+            Inst {
+                dst: r4(b),
+                p0: [x as f32, y as f32, uv.x as f32, uv.y as f32],
+                c0: color,
+                meta: [UBER_GLYPH, z, 0.0, 0.0],
+                ..Default::default()
+            },
+        ),
+        Prim::GlyphXf { o, m: mat, uv, color, lit, sweep, mode } => {
+            let (inv, edge, soft) = glyph_xf_params(mat, uv, sweep)?;
+            let (tz, tw) = match mode {
+                GlyphMode::Coverage => (0.0, 0.0),
+                GlyphMode::Outline { radius, pad } => (radius.max(0.0), pad.max(1.0)),
+                GlyphMode::Glow { radius, pad } => (-radius.max(0.0), pad.max(1.0)),
+            };
+            (
+                K_UBER,
+                none,
+                Inst {
+                    dst: r4(b),
+                    p0: [o[0], o[1], uv.x as f32, uv.y as f32],
+                    c0: color,
+                    c1: inv,
+                    k: [uv.w as f32, uv.h as f32, edge, soft],
+                    c2: lit,
+                    meta: [UBER_GLYPH_XF, z, tz, tw],
+                },
+            )
+        }
+        Prim::Slug { o, m: mat, header, color, lit, sweep } => {
+            let (inv, px_per_u, px_per_v, edge, soft) = slug_params(mat, sweep, color, lit)?;
+            (
+                K_SLUG,
+                none,
+                Inst {
+                    dst: r4(b),
+                    p0: [o[0], o[1], px_per_u, px_per_v],
+                    c0: color,
+                    c1: inv,
+                    k: [header as f32, 0.0, edge, soft],
+                    c2: lit,
+                    meta: [0.0, z, 0.0, 0.0],
+                },
+            )
+        }
+        Prim::Image { rect, image, uv, radius, opacity, hdr } => (
+            K_IMAGE,
+            (if hdr { Tex::ImageHdr(image) } else { Tex::Image(image) }, Tex::None),
+            Inst {
+                dst: r4(b),
+                p0: r4(rect),
+                c0: uv,
+                k: [radius, 0.0, 0.0, opacity],
+                meta: [0.0, z, 0.0, 0.0],
+                ..Default::default()
+            },
+        ),
+        Prim::Effect { rect, image, effect, params, opacity } => (
+            K_EFFECT + effect,
+            (Tex::Image(image), Tex::None),
+            Inst {
+                dst: r4(b),
+                p0: r4(rect),
+                c0: params,
+                k: [0.0, 0.0, 0.0, opacity],
+                meta: [0.0, z, 0.0, 0.0],
+                ..Default::default()
+            },
+        ),
+        Prim::Layer { dst: dd, layer, src, opacity, fade } => {
+            let w = fade.map_or(0.0, |f| f.1);
+            (
+                K_LAYER,
+                (Tex::Layer(layer), fade.map_or(Tex::None, |f| Tex::Layer(f.0))),
+                Inst {
+                    dst: r4(b),
+                    p0: [src.0 as f32, src.1 as f32, w, opacity],
+                    c0: [dd.x as f32, dd.y as f32, 0.0, 0.0],
+                    k: [0.0, 0.0, 0.0, if fade.is_some() { 1.0 } else { 0.0 }],
+                    meta: [0.0, z, 0.0, 0.0],
+                    ..Default::default()
+                },
+            )
+        }
+    };
+    Some((kind, tex, i))
 }
 
 fn encode_segment(
@@ -287,23 +384,9 @@ fn encode_segment(
     batches: &mut Vec<Batch>,
 ) {
     let none = (Tex::None, Tex::None);
-    let mut m = 0usize;
-    let use_depth = if allow_depth && seg.len() >= MIN_DEPTH_DRAWS && should_use_depth(clip, off, seg) {
-        for d in seg {
-            if !matches!(d.prim, Prim::Backdrop { .. }) && !d.cover(clip, off).is_empty() {
-                m += 1;
-            }
-        }
-        (MIN_DEPTH_DRAWS..=MAX_DEPTH_DRAWS).contains(&m)
-    } else {
-        false
-    };
-
-    // Opaque pass: emit opaque solid interiors in front-to-back order (smallest z first) as one
-    // instanced draw so hardware Early-Z rejects occluded opaque panels and translucent draws.
-    if use_depth {
-        let opaque_first = out.len();
-        let mut idx = 0usize;
+    let clip_area = clip.area();
+    let can_depth = allow_depth && seg.len() >= MIN_DEPTH_DRAWS && clip_area >= MIN_DEPTH_OCCLUDED_AREA;
+    if !can_depth {
         for d in seg {
             if matches!(d.prim, Prim::Backdrop { .. }) {
                 continue;
@@ -312,173 +395,111 @@ fn encode_segment(
             if b.is_empty() {
                 continue;
             }
-            idx += 1;
-            if let Prim::Quad { rect, radius, square, fill, border, .. } = d.prim.translated(off.0, off.1) {
-                let dst = match opaque_cover(rect, radius, square, fill, border, b) {
-                    OpaqueCover::None => continue,
-                    OpaqueCover::Full => b,
-                    OpaqueCover::Inner(inner) => inner,
-                };
-                out.push(Inst {
-                    dst: r4(dst),
-                    c0: fill,
-                    meta: [UBER_OPAQUE_QUAD, depth_z(idx, m), 0.0, 0.0],
-                    ..Default::default()
-                });
+            if let Some((kind, tex, inst)) = encode_prim(d.prim.translated(off.0, off.1), b, 0.0) {
+                push_batch(kind, tex, DepthMode::Off, false, inst, out, batches);
             }
         }
-        let opaque_count = out.len() - opaque_first;
-        if opaque_count > 0 {
-            out[opaque_first..].reverse();
-            batches.push(Batch {
-                kind: K_OPAQUE,
-                first: opaque_first as u32,
-                count: opaque_count as u32,
-                tex: none,
-                depth: DepthMode::Write,
-                clear_depth: true,
-            });
-        }
+        return;
     }
 
-    // Translucent pass (or full painter's-order pass when depth is off): back-to-front.
-    let depth = if use_depth { DepthMode::Test } else { DepthMode::Off };
-    let mut idx = 0usize;
-    for d in seg {
-        if matches!(d.prim, Prim::Backdrop { .. }) {
-            continue;
+    // Single pass over `seg`: compute `cover`, `translated`, `opaque_cover`, and the occlusion
+    // heuristic once per draw, routing opaque interiors and translucent draws into dual scratch
+    // buffers. Depth values are stamped once the visible draw count `m` is known.
+    let need_occluded = (clip_area / 4).max(MIN_DEPTH_OCCLUDED_AREA);
+    let need_prior = clip_area / 2;
+    let mut prior_box = Rect::EMPTY;
+    let mut prior_area = 0u64;
+    let mut occluded_area = 0u64;
+    let mut m = 0usize;
+
+    ENCODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        for d in seg {
+            if matches!(d.prim, Prim::Backdrop { .. }) {
+                continue;
+            }
+            let b = d.cover(clip, off);
+            if b.is_empty() {
+                continue;
+            }
+            m += 1;
+            let shifted = d.prim.translated(off.0, off.1);
+            let mut is_full_opaque = false;
+            if let Prim::Quad { rect, radius, square, fill, border, .. } = shifted {
+                match opaque_cover(rect, radius, square, fill, border, b) {
+                    OpaqueCover::None => {}
+                    OpaqueCover::Full => {
+                        is_full_opaque = true;
+                        if b.area() >= 1024 && !prior_box.is_empty() {
+                            occluded_area = occluded_area.saturating_add(b.intersect(&prior_box).area());
+                        }
+                        scratch.opaque.push((
+                            m,
+                            Inst {
+                                dst: r4(b),
+                                c0: fill,
+                                meta: [UBER_OPAQUE_QUAD, 0.0, 0.0, 0.0],
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    OpaqueCover::Inner(inner) => {
+                        if inner.area() >= 1024 && !prior_box.is_empty() {
+                            occluded_area = occluded_area.saturating_add(inner.intersect(&prior_box).area());
+                        }
+                        scratch.opaque.push((
+                            m,
+                            Inst {
+                                dst: r4(inner),
+                                c0: fill,
+                                meta: [UBER_OPAQUE_QUAD, 0.0, 0.0, 0.0],
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+            }
+            prior_box = if prior_box.is_empty() { b } else { prior_box.union(&b) };
+            prior_area = prior_area.saturating_add(b.area());
+
+            if let Some((kind, tex, inst)) = encode_prim(shifted, b, 0.0) {
+                scratch.trans.push(TransDraw { kind, tex, idx: m, is_full_opaque, inst });
+            }
         }
-        let b = d.cover(clip, off);
-        if b.is_empty() {
-            continue;
-        }
-        idx += 1;
-        let z = if use_depth { depth_z(idx, m) } else { 0.0 };
-        let (kind, tex, i) = match d.prim.translated(off.0, off.1) {
-            Prim::Quad { rect, radius, square, fill, border, border_color } => {
-                if use_depth && matches!(opaque_cover(rect, radius, square, fill, border, b), OpaqueCover::Full) {
+
+        let use_depth = (MIN_DEPTH_DRAWS..=MAX_DEPTH_DRAWS).contains(&m)
+            && occluded_area >= need_occluded
+            && prior_area >= need_prior;
+        if use_depth {
+            if !scratch.opaque.is_empty() {
+                let opaque_first = out.len();
+                for &(idx, mut inst) in scratch.opaque.iter().rev() {
+                    inst.meta[1] = depth_z(idx, m);
+                    out.push(inst);
+                }
+                batches.push(Batch {
+                    kind: K_OPAQUE,
+                    first: opaque_first as u32,
+                    count: scratch.opaque.len() as u32,
+                    tex: none,
+                    depth: DepthMode::Write,
+                    clear_depth: true,
+                });
+            }
+            for &TransDraw { kind, tex, idx, is_full_opaque, mut inst } in &scratch.trans {
+                if is_full_opaque {
                     continue;
                 }
-                (
-                    K_UBER,
-                    none,
-                    Inst {
-                        dst: r4(b),
-                        p0: r4(rect),
-                        c0: fill,
-                        c1: border_color,
-                        k: [radius, border, f32::from(square), 0.0],
-                        meta: [UBER_QUAD, z, 0.0, 0.0],
-                        ..Default::default()
-                    },
-                )
+                inst.meta[1] = depth_z(idx, m);
+                push_batch(kind, tex, DepthMode::Test, false, inst, out, batches);
             }
-            Prim::Shadow { rect, radius, sigma, color, cut } => (
-                K_SHADOW,
-                none,
-                Inst {
-                    dst: r4(b),
-                    p0: r4(rect),
-                    c0: color,
-                    c1: cut.map_or([0.0; 4], r4),
-                    k: [radius, 0.0, shadow_sigma(sigma), if cut.is_some() { 1.0 } else { 0.0 }],
-                    meta: [0.0, z, 0.0, 0.0],
-                    ..Default::default()
-                },
-            ),
-            Prim::Backdrop { .. } => continue,
-            Prim::Glyph { x, y, uv, color } => (
-                K_UBER,
-                none,
-                Inst {
-                    dst: r4(b),
-                    p0: [x as f32, y as f32, uv.x as f32, uv.y as f32],
-                    c0: color,
-                    meta: [UBER_GLYPH, z, 0.0, 0.0],
-                    ..Default::default()
-                },
-            ),
-            Prim::GlyphXf { o, m: mat, uv, color, lit, sweep, mode } => {
-                let Some((inv, edge, soft)) = glyph_xf_params(mat, uv, sweep) else { continue };
-                let (tz, tw) = match mode {
-                    GlyphMode::Coverage => (0.0, 0.0),
-                    GlyphMode::Outline { radius, pad } => (radius.max(0.0), pad.max(1.0)),
-                    GlyphMode::Glow { radius, pad } => (-radius.max(0.0), pad.max(1.0)),
-                };
-                (
-                    K_UBER,
-                    none,
-                    Inst {
-                        dst: r4(b),
-                        p0: [o[0], o[1], uv.x as f32, uv.y as f32],
-                        c0: color,
-                        c1: inv,
-                        k: [uv.w as f32, uv.h as f32, edge, soft],
-                        c2: lit,
-                        meta: [UBER_GLYPH_XF, z, tz, tw],
-                    },
-                )
+        } else {
+            for &TransDraw { kind, tex, inst, .. } in &scratch.trans {
+                push_batch(kind, tex, DepthMode::Off, false, inst, out, batches);
             }
-            Prim::Slug { o, m: mat, header, color, lit, sweep } => {
-                let Some((inv, px_per_u, px_per_v, edge, soft)) = slug_params(mat, sweep, color, lit) else {
-                    continue;
-                };
-                (
-                    K_SLUG,
-                    none,
-                    Inst {
-                        dst: r4(b),
-                        p0: [o[0], o[1], px_per_u, px_per_v],
-                        c0: color,
-                        c1: inv,
-                        k: [header as f32, 0.0, edge, soft],
-                        c2: lit,
-                        meta: [0.0, z, 0.0, 0.0],
-                    },
-                )
-            }
-            Prim::Image { rect, image, uv, radius, opacity, hdr } => (
-                K_IMAGE,
-                (if hdr { Tex::ImageHdr(image) } else { Tex::Image(image) }, Tex::None),
-                Inst {
-                    dst: r4(b),
-                    p0: r4(rect),
-                    c0: uv,
-                    k: [radius, 0.0, 0.0, opacity],
-                    meta: [0.0, z, 0.0, 0.0],
-                    ..Default::default()
-                },
-            ),
-            Prim::Effect { rect, image, effect, params, opacity } => (
-                K_EFFECT + effect,
-                (Tex::Image(image), Tex::None),
-                Inst {
-                    dst: r4(b),
-                    p0: r4(rect),
-                    c0: params,
-                    k: [0.0, 0.0, 0.0, opacity],
-                    meta: [0.0, z, 0.0, 0.0],
-                    ..Default::default()
-                },
-            ),
-            Prim::Layer { dst: dd, layer, src, opacity, fade } => {
-                let w = fade.map_or(0.0, |f| f.1);
-                (
-                    K_LAYER,
-                    (Tex::Layer(layer), fade.map_or(Tex::None, |f| Tex::Layer(f.0))),
-                    Inst {
-                        dst: r4(b),
-                        p0: [src.0 as f32, src.1 as f32, w, opacity],
-                        c0: [dd.x as f32, dd.y as f32, 0.0, 0.0],
-                        k: [0.0, 0.0, 0.0, if fade.is_some() { 1.0 } else { 0.0 }],
-                        meta: [0.0, z, 0.0, 0.0],
-                        ..Default::default()
-                    },
-                )
-            }
-        };
-        push_batch(kind, tex, depth, false, i, out, batches);
-    }
+        }
+    });
 }
 
 /// Encodes a clear of `clip` + `draws` (offset applied, boxes clipped) into instances and batches.

@@ -8,7 +8,7 @@
 # (painter's atlas and an egui texture consume the same `CoverageTile`).
 [package]
 name = "nova-icons"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 # The Fluent outlines retain their MIT licence (assets/LICENSE); the nova: outlines are ours.
 license = "MIT OR Apache-2.0"

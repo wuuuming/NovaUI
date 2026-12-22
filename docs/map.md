@@ -122,17 +122,17 @@ reset when nothing can be evicted.
 | `input.rs` | `Input` (what hosts send), `Mods`, `DRAG_SLOP`; the pointer state machine (`Pointer`); hover, press, drag, wheel, keys, popups' outside press |
 | `touch.rs` | one finger's gesture (`Touch`): a contact's `Input::Touch*` into the clicks, drags and `RightClick` a mouse raises, and into `Event::Scroll`; what a finger scrolls and drags is the sheet's (`scroll-events`, `touch-drag`); `Ui::scroll_moves` |
 | `focus.rs` | the keyboard focus on `Ui`: `set_focus`, Tab stops (a list one stop), keys for the focus (press, step a slider, move along a list), the focus visual's on/off, a popup's focus back to its anchor |
-| `access.rs` | the accessibility tree (AccessKit): `Bridge` (a host's adapter and what the client has), nodes from elements, incremental updates from `Tree::access_touched`, requests as input; `Shared` / `Handler` for the adapter's threads |
+| `access.rs` | the accessibility tree (AccessKit): `Bridge` (a host's adapter and what the client has), cached incremental node diffing and `SetValue` from `Tree::access_touched`, requests as input; `Shared` / `Handler` for the adapter's threads |
 | `semantics.rs` | `Role`, `Semantics` (role, label, focusable, `Range`): what an element is to the keyboard and to assistive clients |
-| `element.rs` | `Tree`, `Id`, `El`, `State`, `Listen`, `FrameStats`; the tree's storage and structure, accessibility tracking, images' lifetimes, the window's size |
+| `element.rs` | `Tree`, `Id`, `El` (hot fields inline with `VisualHot`; `layout`, `content`, `visual_extra`, `unit_src`, `action`, `semantics` boxed off-line), `State`, `Listen`, `FrameStats`; the tree's storage and structure, SoA `BvhLevel` spatial index, accessibility tracking, images' lifetimes, the window's size |
 | `element/setters.rs` | what an app writes to an element (layout, look, content, state, what it listens for), each flagging only what must be redone |
 | `element/motion.rs` | tweens started, turned and stopped; entrances and exits; each frame's step |
 | `element/frame.rs` | deadlines, damage, layout (with subtree relayout boundaries), positions, groups, layers, display lists with 4-ary BVH culling, and the frame driver (`Tree::frame`) |
 | `element/hit.rs` | hit tests, ancestors |
 | `style.rs` | `Layout`, `Visual`, `Content` and its parts, `Material`, `Shadow`, `Cursor`, `Units` |
-| `geom.rs` | `Rect`, `Color`, `Damage`, `erf` |
+| `geom.rs` | `Rect`, `Color`, `Damage` (inline rects, no heap allocation), `erf` |
 | `anim.rs` | `Prop`, `Ease`, `Tween` (an eased value of time), `Glide` + `GlideSkin` (a scroll offset's motion: glided to, wheeled, panned, flung), `Then`, `Pose`, `Anim` (an element's tween) |
-| `dsl.rs` | `Val`, `Sheet`, `Doc` (elements built, bindings, compiled `DeclPlan`, `let`s and latches, tweens, fragments adopted) |
+| `dsl.rs` | `Val`, `BindId`, `Sheet`, `Doc` (elements built, bindings with `bind_handle`/`set_id` for lookup-free updates, compiled `DeclPlan`, `let`s and latches, tweens, fragments adopted) |
 | `dsl/parse.rs` | lexer, parser, components' expansion, `Profile`/`parse_fragment` |
 | `dsl/eval.rs` | compiled register bytecode expressions (`CompiledEx`, `Eval`, `Cond`, the math functions) |
 | `dsl/apply.rs` | the property table (`apply`) and what it resolves against the sheet's tokens (colours, numbers, lengths, type, shadows) |
@@ -152,20 +152,20 @@ reset when nothing can be evicted.
 | `image/gainmap.rs` | gain-map JPEG (Ultra HDR): find the gain map and its `hdrgm` metadata, the HDR rendition for a headroom, half floats |
 | `theme.rs` | `Theme` tokens; `winui_dark`, `material3_dark`/`light`; process-global `install`/`current` |
 | `i18n.rs` | `Strings`: tables per locale, fallback, `{name}` arguments, prefixes for plugins |
-| `widgets/` | `Flyout` + `Place` (placement, enter/exit, scroll), `VirtualList` (fixed-pitch and Fenwick-tree variable-height rows by place, reused; a carried place and rows giving way), `Scroller` (what scrolls one thing: its `Glide`, its rail, and what a wheel, a finger and the rail do to them) and `Scrollbar` (the rail's mechanics, its expansion a `Tween`), `TextEdit` (`text_field.rs`), `switch`, `qr` |
-| `trace.rs` | `NOVAUI_TRACE` per-second and per-turn lines, stall count, GPU time per frame (`Backend::gpu_frames`), counting allocator |
+| `widgets/` | `Flyout` + `Place` (placement, enter/exit, scroll), `VirtualList` (fixed-pitch, `sync_laid_out`, and Fenwick-tree variable-height rows by place, reused; a carried place and rows giving way), `Scroller` (what scrolls one thing: its `Glide`, its rail, and what a wheel, a finger and the rail do to them) and `Scrollbar` (the rail's mechanics, its expansion a `Tween`), `TextEdit` (`text_field.rs`), `switch`, `qr` |
+| `trace.rs` | `NOVAUI_TRACE` per-second and per-turn lines (single-owner guard so overlays do not truncate the main window's log), stall count, GPU time per frame (`Backend::gpu_frames`), counting allocator |
 | `audit.rs` | `contract!` checks, on in debug or with `NOVAUI_AUDIT=1` |
 | `error.rs` | `Error` (`Parse`, `Platform`) |
 | `render/primitive.rs` | `Prim` (including `Slug` and `GlyphMode`), `Draw`, `Target`, `Backend` trait, Kawase sizes |
-| `render/batch.rs` | the renderer's shader as built (`HLSL`, `spirv`), ubershader & painter's-order Early-Z instance encoding shared by D3D11 and Vulkan |
-| `render/slug.rs` | `SlugAtlas` (`RGBA32F` curve/band table), outline-to-quadratic conversion, and CPU reference evaluator |
-| `render/d3d11.rs`, `vulkan.rs`, `software.rs` | the three backends |
+| `render/batch.rs` | the renderer's shader as built (`HLSL`, `spirv`), single-pass ubershader & painter's-order Early-Z instance encoding shared by D3D11 and Vulkan |
+| `render/slug.rs` | lazily allocated `SlugAtlas` (`RGBA32F` curve/band table), outline-to-quadratic conversion, and CPU reference evaluator |
+| `render/d3d11.rs`, `vulkan.rs`, `software.rs` | the three backends: D3D11 (`StateCache`, dynamic constant buffer, batched backdrop passes), Vulkan (16 MiB slab sub-allocator, `FRAMES_IN_FLIGHT = 2`, batched barriers, persistent cached descriptor sets, generation-tracked upload tickets), Software (persistent `BandPool`) |
 | `platform/mod.rs` | `Window` and its requests, `Options`, `Bounds` (an ordinary window's kept place and size), `run` (Linux: Wayland, else X11); `OverlayOptions`, `Place`, `run_overlay`, `spawn_overlay` |
-| `platform/win32.rs` (+`win32_vblank.rs`, `window_state.rs`) | Win32 host, file dialogs, clipboard, locale; working-set trims (spec §7.0a) |
+| `platform/win32.rs` (+`win32_vblank.rs`, `window_state.rs`) | Win32 host (`WindowContext`), file dialogs, clipboard, locale; working-set trims (spec §7.0a) |
 | `platform/win32_overlay.rs` | Win32 overlays: the window, its place about its bottom centre, click-through and the pointer hook |
 | `platform/win32_hdr.rs` | the window's output, HDR or SDR: SDR white and peak (`Backend::set_output`) |
-| `platform/wayland.rs` | Wayland host (Vulkan, else the software canvas on `wl_shm`; falls back to X11 when it cannot open); input methods through `zwp_text_input_v3`; overlays as layer surfaces (`Layered`: margins, the host's own drag) |
-| `platform/x11.rs` | X11 host (Vulkan or software `XPutImage`) |
+| `platform/wayland.rs` | Wayland host (Vulkan, else double-buffered persistent `wl_shm_pool`; `xdg_toplevel::State::Suspended` visibility; falls back to X11 when it cannot open); input methods through `zwp_text_input_v3`; overlays as layer surfaces (`Layered`: margins, the host's own drag) |
+| `platform/x11.rs` | X11 host (Vulkan or software `XPutImage` with `SoftwareX11` GC drop; `Host::visible()` occlusion tracking) |
 | `platform/x11_overlay.rs` | X11 overlays: the ARGB window and its properties, the main display's work area, the place about its bottom centre, click-through (XFixes) and raw motion (XInput2) |
 | `platform/xim.rs` | X11 input methods (XIM): over-the-spot at the caret, on-the-spot (preedit through callbacks) where that is all, server start and restart |
 | `platform/linux.rs` | shared by both Linux hosts: wake pipe, keysym → VK, the input method's preedit to `Ui` (`Preedit`), KDE shadow tiles, caption press, dialogs and clipboard via child processes, locale, environment preparation |

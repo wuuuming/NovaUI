@@ -318,9 +318,9 @@ now waits only from now). The target is 0.
     what changed.
   - During layout, ancestors of dirty nodes are stamped with a generation (`on_path`) so
     positioning skips clean subtrees.
-- **Hit testing** walks the live element tree order (`Tree::order`, rebuilt only on structure
-  changes) in reverse paint order, applying group/scroll offsets and checking element hit bounds
-  and clips without rebuilding a list after each frame.
+- **Hit testing** traverses the SoA 4-ary BVH (`BvhLevel`) over `Tree::order` (rebuilt only on
+  structure changes) in reverse paint order, applying group/scroll offsets and checking element hit
+  bounds and clips without rebuilding a list after each frame.
 - **Draw lists are rebuilt when the structure changes** (an element added, removed or
   reordered): a walk of the tree. A long list therefore reuses its rows (`VirtualList`) rather
   than adding and removing them as it scrolls.
@@ -373,7 +373,8 @@ now waits only from now). The target is 0.
 
 ## 9. How this is enforced
 
-Counters live in `Tree::stats` and the `Runner`, are written by `NOVAUI_TRACE`, and are checked
+Counters live in `Tree::stats` and the `Runner`, are written by `NOVAUI_TRACE` (single-owner per
+process so auxiliary overlays do not truncate the main window's log), and are checked
 by the tests that the measuring scripts already drive:
 
 | Counter | Must be | Catches |

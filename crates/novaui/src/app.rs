@@ -242,6 +242,8 @@ pub struct Ui {
     pub(crate) sched: crate::sched::Sched,
     /// Messages to deliver this turn (kept, not allocated each turn).
     pub(crate) msgs: Vec<(crate::sched::Message, crate::trace::Site)>,
+    /// Model notification messages drained during phase 3 flush (reused across frames).
+    pub(crate) flush_buf: Vec<crate::sched::Message>,
     /// `NOVAUI_TRACE`'s counters, when it is set.
     pub(crate) trace: Option<Box<crate::trace::Trace>>,
     /// The turn's one clock reading (`runtime.md`, "Time and timers").
@@ -345,6 +347,7 @@ impl Ui {
             dismissing: false,
             sched: Default::default(),
             msgs: Vec::new(),
+            flush_buf: Vec::new(),
             trace: crate::trace::Trace::from_env(),
             now: 0.0,
             period: 1.0 / 60.0,
@@ -453,13 +456,15 @@ impl Ui {
         self.cursor
     }
 
-    /// A cursor over every element's own (autoscroll's), shown at once; `None` gives the
-    /// elements theirs back at the next pointer move.
+    /// A cursor over every element's own (autoscroll's), shown at once; `None` restores the
+    /// element's cursor immediately without waiting for pointer motion.
     pub fn set_cursor_override(&mut self, c: Option<Cursor>) {
         self.cursor_override = c;
-        if let Some(c) = c {
-            self.cursor = c;
-        }
+    }
+
+    /// The active cursor: override if set, otherwise the hovered element's cursor.
+    pub(crate) fn effective_cursor(&self) -> Cursor {
+        self.cursor_override.unwrap_or(self.cursor)
     }
 
     /// The string tables and the active locale.
@@ -487,7 +492,7 @@ impl Ui {
     pub fn text_width(&mut self, s: &str, size: f32, weight: u16) -> f32 {
         let k = self.scale();
         let st = crate::text::TextStyle { size: size * k, line: size * k * 1.4, weight };
-        self.tree.text_mut().layout(s, &st, 0, 1, crate::text::Align::Start).ink_w as f32
+        self.tree.text_mut().measure(s, &st, 0, 1).ink_w as f32
     }
 
     /// The text's first family's measures (`text::FontMetrics`) at em size `size` (dips) and
@@ -512,7 +517,7 @@ impl Ui {
         // One that waits (`Clock::frame_at`) wants the frame at its time.
         let tick = self.sched.ticking(self.now).then_some(self.now);
         let waiting = self.sched.next_waiting_tick(self.now);
-        [self.next_app_wake(), self.tree.trim_at(), self.tree.next_leave(), tick, waiting]
+        [self.next_app_wake(), self.next_blink(), self.tree.trim_at(), self.tree.next_leave(), tick, waiting]
             .into_iter()
             .flatten()
             .reduce(f64::min)
@@ -521,7 +526,7 @@ impl Ui {
     /// App timers remain runnable while the native window cannot draw (tickers are held). A
     /// backend trim needs a frame, so its overdue deadline must not spin a minimized host.
     pub(crate) fn next_app_wake(&self) -> Option<f64> {
-        [self.sched.next_timer(), self.next_blink(), self.touch.next_wake()].into_iter().flatten().reduce(f64::min)
+        [self.sched.next_timer(), self.touch.next_wake()].into_iter().flatten().reduce(f64::min)
     }
 
     /// A timer, unarmed: `Timer::at` / `within` arm it. It delivers `msg` (`Event::Message`).
@@ -744,5 +749,5 @@ pub fn settle<A: App + ?Sized>(app: &mut A, ui: &mut Ui, dispatch_us: u64) {
 /// One turn without a window (headless drivers, tests): phases 2–5 at `ui.now`, in the order
 /// a host runs them (`runtime.md`, "One turn, in order"). Drawing the frame is the driver's.
 pub fn turn<A: App + ?Sized>(app: &mut A, ui: &mut Ui) {
-    crate::runner::deliver(ui, app, 1.0 / 60.0);
+    crate::runner::deliver(ui, app, ui.period, true);
 }

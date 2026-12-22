@@ -50,6 +50,7 @@ impl Tree {
     /// Entrance along `axes`' axes that continues from where the element stands (a reversed
     /// exit, a page turned back mid-way): no jump.
     pub fn reenter(&mut self, id: Id, axes: crate::anim::Pose, secs: f32, ease: Ease, now: f64) {
+        self.keep(id);
         self.animate_pose(id, axes.rest(), secs, ease, now);
     }
 
@@ -166,7 +167,7 @@ impl Tree {
         let mut kept = 0;
         for r in 0..anims.len() {
             let a = &anims[r];
-            if !self.els[a.el as usize].alive {
+            if !self.els[a.el as usize].alive() {
                 continue;
             }
             let (id, prop) = (self.id_of(a.el), a.prop);
@@ -203,5 +204,26 @@ impl Tree {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reenter_cancels_pending_hide_and_keeps_children() {
+        let mut tree = Tree::new(100, 100, 1.0);
+        let root = tree.root();
+        let pane = tree.add(root, Layout::default(), Visual::default(), Content::None);
+        let child = tree.add(pane, Layout::default(), Visual::default(), Content::None);
+        let end =
+            tree.exit(pane, crate::anim::Pose { opacity: 0.0, dx: None, dy: None }, 0.2, Ease::Linear, 0.0, Then::Hide);
+        assert!(tree.is_leaving(pane));
+        tree.reenter(pane, crate::anim::Pose { opacity: 0.0, dx: None, dy: None }, 0.2, Ease::Linear, 0.05);
+        assert!(!tree.is_leaving(pane));
+        tree.serve_leaving(end + 1.0);
+        assert!(tree.alive(child), "reentered pane must keep its children past the old exit deadline");
+        assert_ne!(tree.el(pane).layout().display, Display::None);
     }
 }

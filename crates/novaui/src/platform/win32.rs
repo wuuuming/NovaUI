@@ -9,7 +9,7 @@ use crate::input::{Input, Mods, MouseButton};
 use crate::render::primitive::Backend;
 use crate::runner::{self, Pacer};
 use crate::style::Cursor;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
@@ -72,14 +72,62 @@ impl HostWake {
 }
 
 thread_local! {
+    /// Minimum window client size, kept separate so sibling overlay code can set it directly.
+    static MIN_SIZE: RefCell<(i32, i32)> = const { RefCell::new((320, 200)) };
+    /// Pending window messages, kept separate so sibling capture tests can inspect/clear them.
     static QUEUE: RefCell<Vec<Msg>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Per-thread window state: each window runs on a thread of its own (an overlay beside the main
+/// window), and its procedure reads only its own.
+struct WindowContext {
     /// The running app. The main loop and the window procedure both step it: during Win32's
     /// modal size/move loop only the window procedure runs, so it renders from WM_SIZE itself.
-    static RUNNER: RefCell<Option<Runner>> = const { RefCell::new(None) };
-    static MIN_SIZE: RefCell<(i32, i32)> = const { RefCell::new((320, 200)) };
-    static RELEASING_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Taken out across `Runner::step` so re-entrant messages never trip `RefCell` borrows.
+    runner: Option<Runner>,
+    releasing_capture: bool,
     /// Host start Instant paired with its QPC counter and QPC frequency (`pointer_time`).
-    static CLOCK: Cell<Option<(Instant, i64, f64)>> = const { Cell::new(None) };
+    clock: Option<(Instant, i64, f64)>,
+    /// The refresh thread while the modal size/move loop runs (`vblank`).
+    vblank: Option<vblank::Vblank>,
+    /// Inside Win32's modal size/move loop.
+    in_sizemove: bool,
+    /// The window is fullscreen (borderless over its monitor): no frame inset, no resize border.
+    fullscreen: bool,
+    /// The pointer's leaving is tracked (`TrackMouseEvent`), over the client and the caption.
+    tracking: bool,
+    nc_tracking: bool,
+    /// High UTF-16 surrogate saved between paired `WM_CHAR` messages.
+    high_surrogate: u16,
+    cursor: Cursor,
+    /// The window's UI Automation adapter and its activation handler: `wndproc` answers
+    /// `WM_GETOBJECT` with them, the turn sends updates through them (`UiaAccess`).
+    access: Option<(accesskit_windows::Adapter, crate::access::Handler)>,
+    /// The window trimmed as it went down (`Msg::Size`); the loop measures its settled level.
+    minimize_trimmed: bool,
+}
+
+impl WindowContext {
+    const fn new() -> Self {
+        Self {
+            runner: None,
+            releasing_capture: false,
+            clock: None,
+            vblank: None,
+            in_sizemove: false,
+            fullscreen: false,
+            tracking: false,
+            nc_tracking: false,
+            high_surrogate: 0,
+            cursor: Cursor::Arrow,
+            access: None,
+            minimize_trimmed: false,
+        }
+    }
+}
+
+thread_local! {
+    static CTX: RefCell<WindowContext> = const { RefCell::new(WindowContext::new()) };
 }
 
 enum Msg {
@@ -107,13 +155,24 @@ fn queued() -> bool {
 /// Steps the app now, unless a step is already running (a message sent from inside it): then the
 /// message stays queued for the running step's loop.
 fn step_now() {
-    RUNNER.with(|r| {
-        if let Ok(mut g) = r.try_borrow_mut() {
-            if let Some(r) = g.as_mut() {
-                r.step();
+    struct Restore(Option<Runner>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(r) = self.0.take() {
+                CTX.with(|c| {
+                    let mut g = c.borrow_mut();
+                    if g.runner.is_none() {
+                        g.runner = Some(r);
+                    }
+                });
             }
         }
-    });
+    }
+    let runner = CTX.with(|c| c.try_borrow_mut().ok()?.runner.take());
+    let mut guard = Restore(runner);
+    if let Some(r) = guard.0.as_mut() {
+        r.step();
+    }
 }
 
 /// The window's system menu at screen `(x, y)`, its items enabled for the window's state, and
@@ -146,23 +205,6 @@ fn show_system_menu(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-thread_local! {
-    /// The refresh thread while the modal size/move loop runs (`vblank`).
-    static VBLANK: RefCell<Option<vblank::Vblank>> = const { RefCell::new(None) };
-}
-
-// The window's own state, per thread: each window runs on a thread of its own (an overlay
-// beside the main window), and its procedure reads only its own.
-thread_local! {
-    /// Inside Win32's modal size/move loop.
-    static IN_SIZEMOVE: Cell<bool> = const { Cell::new(false) };
-    /// The window is fullscreen (borderless over its monitor): no frame inset, no resize border.
-    static FULLSCREEN: Cell<bool> = const { Cell::new(false) };
-    /// The pointer's leaving is tracked (`TrackMouseEvent`), over the client and the caption.
-    static TRACKING: Cell<bool> = const { Cell::new(false) };
-    static NC_TRACKING: Cell<bool> = const { Cell::new(false) };
-}
-
 /// Turns off what Windows draws and does for a touch on `hwnd` by itself (the contact's circle,
 /// the tap's and the double tap's marks, the press-and-hold ring and its secondary press): `Ui`
 /// follows the contact and makes of it what it is (`touch.rs`).
@@ -190,7 +232,7 @@ fn init_clock(t0: Instant) {
         let _ = QueryPerformanceCounter(&mut qpc);
         let _ = QueryPerformanceFrequency(&mut freq);
     }
-    CLOCK.with(|c| c.set(Some((t0, qpc, freq.max(1) as f64))));
+    CTX.with(|c| c.borrow_mut().clock = Some((t0, qpc, freq.max(1) as f64)));
 }
 
 fn is_touch_pointer(pointer_id: u32) -> bool {
@@ -212,7 +254,7 @@ fn pointer_client_xy(hwnd: HWND, pi: &POINTER_INFO) -> (f32, f32) {
 }
 
 fn pointer_time(pi: &POINTER_INFO) -> f64 {
-    CLOCK.with(|c| match c.get() {
+    CTX.with(|c| match c.borrow().clock {
         Some((_, qpc0, freq)) if pi.PerformanceCount != 0 && freq > 0.0 => {
             (pi.PerformanceCount as i64 - qpc0).max(0) as f64 / freq
         }
@@ -355,7 +397,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             // The client area is the whole window. When maximised, Windows positions the
             // window beyond the monitor by the frame thickness: inset by it.
             // Fullscreen covers the monitor exactly (rcMonitor): nothing lies off it.
-            if is_zoomed(hwnd) && !FULLSCREEN.with(Cell::get) {
+            if is_zoomed(hwnd) && !CTX.with(|c| c.borrow().fullscreen) {
                 let f = frame_thickness(hwnd);
                 // SAFETY: with wParam TRUE, `lp` points at Windows' NCCALCSIZE_PARAMS for this
                 // call, ours to change until we return; no other reference to it exists.
@@ -372,17 +414,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let mut rc = RECT::default();
             // SAFETY: `rc` is a live local for the call.
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-            let hit = RUNNER.with(|r| {
-                r.try_borrow()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|r| r.app.nc_hit(&r.ui, pt.x, pt.y)))
-                    .unwrap_or(NcHit::Client)
+            let (hit, fullscreen) = CTX.with(|c| {
+                let Ok(g) = c.try_borrow() else { return (NcHit::Client, false) };
+                let h = g.runner.as_ref().map(|r| r.app.nc_hit(&r.ui, pt.x, pt.y)).unwrap_or(NcHit::Client);
+                (h, g.fullscreen)
             });
             if hit == NcHit::ClientControl {
                 return LRESULT(HTCLIENT as isize);
             }
             let b = frame_thickness(hwnd);
-            let bordered = !is_zoomed(hwnd) && !FULLSCREEN.with(Cell::get) && !overlay::OVERLAY.with(Cell::get);
+            let bordered = !is_zoomed(hwnd) && !fullscreen && !overlay::OVERLAY.with(std::cell::Cell::get);
             if bordered {
                 use super::FrameBorder as B;
                 if let Some(part) = B::at(pt.x, pt.y, rc.right, rc.bottom, b) {
@@ -410,7 +451,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         // Over the caption the pointer moves as over the rest (hover), as on the Linux hosts.
         WM_NCMOUSEMOVE if wp.0 == HTMAXBUTTON as usize || wp.0 == HTCAPTION as usize => {
-            if !NC_TRACKING.with(|v| v.replace(true)) {
+            if !CTX.with(|c| std::mem::replace(&mut c.borrow_mut().nc_tracking, true)) {
                 track_leave(hwnd, TME_LEAVE | TME_NONCLIENT);
             }
             let pt = to_client(hwnd, lp);
@@ -431,15 +472,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             return LRESULT(0);
         }
         WM_NCMOUSELEAVE => {
-            NC_TRACKING.with(|v| v.set(false));
+            CTX.with(|c| c.borrow_mut().nc_tracking = false);
             // From the caption into the client the pointer has not left.
             if !overlay::pointer_inside(hwnd) {
                 push(Msg::In(Input::Leave));
             }
         }
         // An overlay is never activated, not even by a press or touch.
-        WM_MOUSEACTIVATE if overlay::OVERLAY.with(Cell::get) => return LRESULT(MA_NOACTIVATE as isize),
-        WM_POINTERACTIVATE if overlay::OVERLAY.with(Cell::get) => return LRESULT(PA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE if overlay::OVERLAY.with(std::cell::Cell::get) => return LRESULT(MA_NOACTIVATE as isize),
+        WM_POINTERACTIVATE if overlay::OVERLAY.with(std::cell::Cell::get) => return LRESULT(PA_NOACTIVATE as isize),
         WM_NCPOINTERDOWN | WM_NCPOINTERUPDATE | WM_NCPOINTERUP => {
             let pointer_id = (wp.0 & 0xffff) as u32;
             let ht = ((wp.0 >> 16) & 0xffff) as u32;
@@ -504,7 +545,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 Input::Up(pt.x, pt.y, MouseButton::Right)
             }));
             step_now();
-            if !down && !overlay::OVERLAY.with(Cell::get) {
+            if !down && !overlay::OVERLAY.with(std::cell::Cell::get) {
                 let (sx, sy) = xy(lp);
                 show_system_menu(hwnd, sx, sy);
             }
@@ -550,25 +591,39 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         // refresh keeps animations, playback and wakes going (`vblank`; a window timer would
         // tick on the system's ~15.6 ms clock instead).
         WM_ENTERSIZEMOVE => {
-            IN_SIZEMOVE.with(|v| v.set(true));
-            let period = RUNNER.with(|r| r.try_borrow().ok()?.as_ref().map(|r| r.pacer.period)).unwrap_or(1.0 / 60.0);
+            let period = CTX.with(|c| {
+                let mut g = c.borrow_mut();
+                g.in_sizemove = true;
+                g.runner.as_ref().map(|r| r.pacer.period).unwrap_or(1.0 / 60.0)
+            });
             let thread = vblank::Vblank::start(hwnd, monitor_of(hwnd), period);
-            VBLANK.with(|v| *v.borrow_mut() = Some(thread));
+            let old = CTX.with(|c| c.borrow_mut().vblank.replace(thread));
+            drop(old);
         }
         WM_EXITSIZEMOVE => {
-            IN_SIZEMOVE.with(|v| v.set(false));
+            let old = CTX.with(|c| {
+                let mut g = c.borrow_mut();
+                g.in_sizemove = false;
+                g.vblank.take()
+            });
+            drop(old);
             push(Msg::SizeMoveEnd);
-            VBLANK.with(|v| v.borrow_mut().take());
         }
         vblank::WM_APP_VBLANK => {
-            VBLANK.with(|v| v.borrow().as_ref().map(vblank::Vblank::handled));
-            if IN_SIZEMOVE.with(Cell::get) {
+            let in_sizemove = CTX.with(|c| {
+                let g = c.borrow();
+                if let Some(v) = g.vblank.as_ref() {
+                    v.handled();
+                }
+                g.in_sizemove
+            });
+            if in_sizemove {
                 step_now();
             }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            if !TRACKING.with(|v| v.replace(true)) {
+            if !CTX.with(|c| std::mem::replace(&mut c.borrow_mut().tracking, true)) {
                 track_leave(hwnd, TME_LEAVE);
             }
             let (x, y) = xy(lp);
@@ -578,12 +633,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_CAPTURECHANGED if lp.0 != hwnd.0 as isize => {
             // ReleaseCapture itself sends this synchronously. Mouse capture is not keyboard
             // focus, and our own release must not cancel the Up that commits a drag.
-            if !RELEASING_CAPTURE.with(|v| v.get()) {
+            if !CTX.with(|c| c.borrow().releasing_capture) {
                 push(Msg::In(Input::CaptureLost));
             }
         }
         WM_MOUSELEAVE => {
-            TRACKING.with(|v| v.set(false));
+            CTX.with(|c| c.borrow_mut().tracking = false);
             // From the client onto the caption the pointer has not left.
             if !overlay::pointer_inside(hwnd) {
                 push(Msg::In(Input::Leave));
@@ -627,12 +682,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             )));
             // SAFETY: no arguments; reads this thread's capture.
             if !held && unsafe { GetCapture() } == hwnd {
-                RELEASING_CAPTURE.with(|v| {
-                    let previous = v.replace(true);
-                    // SAFETY: no arguments; releases this thread's capture.
-                    let _ = unsafe { ReleaseCapture() };
-                    v.set(previous);
-                });
+                let previous = CTX.with(|c| std::mem::replace(&mut c.borrow_mut().releasing_capture, true));
+                // SAFETY: no arguments; releases this thread's capture (sends WM_CAPTURECHANGED
+                // synchronously, so `CTX` is not borrowed across this call).
+                let _ = unsafe { ReleaseCapture() };
+                CTX.with(|c| c.borrow_mut().releasing_capture = previous);
             }
         }
         WM_XBUTTONUP => {
@@ -680,9 +734,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if let Some(ch) = char::from_u32(c) {
                 push(Msg::In(Input::Char(ch)));
             } else if (0xD800..0xDC00).contains(&c) {
-                HIGH.with(|h| *h.borrow_mut() = c as u16);
+                CTX.with(|ctx| ctx.borrow_mut().high_surrogate = c as u16);
             } else if (0xDC00..0xE000).contains(&c) {
-                let hi = HIGH.with(|h| *h.borrow());
+                let hi = CTX.with(|ctx| ctx.borrow().high_surrogate);
                 if let Some(Ok(ch)) = char::decode_utf16([hi, c as u16]).next() {
                     push(Msg::In(Input::Char(ch)));
                 }
@@ -690,16 +744,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             return LRESULT(0);
         }
         WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
-            let c = CURSOR.with(|c| *c.borrow());
-            let id = match c {
-                Cursor::Arrow => IDC_ARROW,
-                Cursor::Hand => IDC_HAND,
-                Cursor::Text => IDC_IBEAM,
-                Cursor::Grab | Cursor::Grabbing => IDC_SIZEALL,
-                Cursor::ScrollNS => IDC_SIZENS,
-            };
-            // SAFETY: a system cursor id (no module, no pointer); SetCursor takes a handle.
-            unsafe { SetCursor(LoadCursorW(None, id).unwrap_or_default()) };
+            let c = CTX.with(|ctx| ctx.borrow().cursor);
+            // SAFETY: cached process-wide system cursor handle.
+            unsafe { SetCursor(system_cursor(c)) };
             return LRESULT(1);
         }
         WM_DROPFILES => {
@@ -795,11 +842,6 @@ fn dropped_files(h: HDROP) -> Vec<PathBuf> {
     }
 }
 
-thread_local! {
-    static HIGH: RefCell<u16> = const { RefCell::new(0) };
-    static CURSOR: RefCell<Cursor> = const { RefCell::new(Cursor::Arrow) };
-}
-
 pub struct Host {
     pub hwnd: HWND,
     be: Box<dyn Backend>,
@@ -822,44 +864,63 @@ pub struct Host {
     output_check: bool,
     /// The window's accessibility tree (UI Automation through `ACCESS`), when the app asked for it.
     access: Option<crate::access::Bridge>,
+    /// Last IME caret position sent to IMM32, to avoid redundant kernel calls every frame.
+    last_ime_at: Option<(i32, i32, i32)>,
+    /// Last focused IME target element, so switching fields resets composition.
+    last_ime_target: Option<Option<crate::Id>>,
     /// The window is an overlay (`OverlayOptions`): it is sized by the app, keeps its place, can
     /// let the pointer through, and draws SDR with alpha.
     overlay: bool,
 }
 
-thread_local! {
-    /// The window's UI Automation adapter and its activation handler: `wndproc` answers
-    /// `WM_GETOBJECT` with them, the turn sends updates through them (`UiaAccess`).
-    static ACCESS: RefCell<Option<(accesskit_windows::Adapter, crate::access::Handler)>> = const { RefCell::new(None) };
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Release thread-local window state outside the `CTX` borrow so exiting a window/overlay
+        // leaves no stale adapters or refresh threads behind and Drop impls never re-enter `CTX`.
+        let (vblank, access) = CTX.with(|c| {
+            let mut g = c.borrow_mut();
+            g.in_sizemove = false;
+            g.fullscreen = false;
+            g.tracking = false;
+            g.nc_tracking = false;
+            g.minimize_trimmed = false;
+            g.releasing_capture = false;
+            g.high_surrogate = 0;
+            g.cursor = Cursor::Arrow;
+            (g.vblank.take(), g.access.take())
+        });
+        drop(vblank);
+        drop(access);
+    }
 }
 
 /// `WM_GETOBJECT`: UI Automation asks for the window's provider. The first ask only notes that
 /// a client wants the tree (built in the next turn); the answer's call into UIA is made outside
-/// the adapter's borrow, as it can send a nested `WM_GETOBJECT`.
+/// the `CTX` borrow, as it can send a nested `WM_GETOBJECT`.
 fn access_getobject(wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let answer = ACCESS.with(|a| {
-        let mut g = a.try_borrow_mut().ok()?;
-        let (adapter, handler) = g.as_mut()?;
+    let answer = CTX.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let (adapter, handler) = g.access.as_mut()?;
         adapter.handle_wm_getobject(accesskit_windows::WPARAM(wp.0), accesskit_windows::LPARAM(lp.0), handler)
     })?;
     let r: accesskit_windows::LRESULT = answer.into();
     Some(LRESULT(r.0))
 }
 
-/// The turn's side of the adapter in `ACCESS`. Its events are raised outside the borrow: a
+/// The turn's side of the adapter in `CTX`. Its events are raised outside the borrow: a
 /// client may call back into the window procedure.
 struct UiaAccess;
 
 impl crate::access::Adapter for UiaAccess {
     fn update(&mut self, make: &mut dyn FnMut() -> accesskit::TreeUpdate) {
-        let events = ACCESS.with(|a| a.try_borrow_mut().ok()?.as_mut()?.0.update_if_active(make));
+        let events = CTX.with(|c| c.try_borrow_mut().ok()?.access.as_mut()?.0.update_if_active(make));
         if let Some(e) = events {
             e.raise();
         }
     }
 
     fn window_focus(&mut self, on: bool) {
-        let events = ACCESS.with(|a| a.try_borrow_mut().ok()?.as_mut()?.0.update_window_focus_state(on));
+        let events = CTX.with(|c| c.try_borrow_mut().ok()?.access.as_mut()?.0.update_window_focus_state(on));
         if let Some(e) = events {
             e.raise();
         }
@@ -950,7 +1011,7 @@ impl Host {
                 let mon = monitor_of(hwnd);
                 let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
                 let _ = GetMonitorInfoW(mon, &mut mi);
-                FULLSCREEN.with(|v| v.set(true));
+                CTX.with(|c| c.borrow_mut().fullscreen = true);
                 let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
                 // WS_MAXIMIZE off with the frame: the window is now a plain popup-sized one.
                 SetWindowLongW(hwnd, GWL_STYLE, (style.0 & !(WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0)) as i32);
@@ -974,7 +1035,7 @@ impl Host {
                     let suppress_zoom = p.showCmd == SW_SHOWMAXIMIZED.0 as u32
                         && DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled as *const _ as _, 4)
                             .is_ok();
-                    FULLSCREEN.with(|v| v.set(false));
+                    CTX.with(|c| c.borrow_mut().fullscreen = false);
                     mark_fullscreen(hwnd, false);
                     let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
                     SetWindowLongW(hwnd, GWL_STYLE, (style.0 | WS_OVERLAPPEDWINDOW.0) as i32);
@@ -1097,7 +1158,7 @@ fn host_loop(made: Made, make: impl FnOnce(&mut Ui) -> Box<dyn App>) -> Result<(
         let shared = crate::access::Shared::new(wake.clone());
         let hwnd = accesskit_windows::HWND(hwnd.0);
         let adapter = accesskit_windows::Adapter::new(hwnd, false, crate::access::Handler(shared.clone()));
-        ACCESS.with(|a| *a.borrow_mut() = Some((adapter, crate::access::Handler(shared.clone()))));
+        CTX.with(|c| c.borrow_mut().access = Some((adapter, crate::access::Handler(shared.clone()))));
         crate::access::Bridge::new(shared, Box::new(UiaAccess), title)
     });
     let t0 = Instant::now();
@@ -1119,6 +1180,8 @@ fn host_loop(made: Made, make: impl FnOnce(&mut Ui) -> Box<dyn App>) -> Result<(
         // An overlay draws SDR: its alpha is the composition's.
         output_check: !overlay,
         access,
+        last_ime_at: None,
+        last_ime_target: None,
         overlay,
     };
     let mut ui = Ui::new(cw, ch, scale);
@@ -1141,7 +1204,7 @@ fn host_loop(made: Made, make: impl FnOnce(&mut Ui) -> Box<dyn App>) -> Result<(
         // SAFETY: a handle and a plain value.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
     }
-    RUNNER.with(|r| *r.borrow_mut() = Some(Runner { host, ui, app, pacer: Pacer::new(refresh_hz(hwnd)) }));
+    CTX.with(|c| c.borrow_mut().runner = Some(Runner { host, ui, app, pacer: Pacer::new(refresh_hz(hwnd)) }));
 
     let mut quit = false;
     let sleep = LoopSleep::new();
@@ -1162,9 +1225,9 @@ fn host_loop(made: Made, make: impl FnOnce(&mut Ui) -> Box<dyn App>) -> Result<(
     let mut settled = usize::MAX;
     let mut settle_at: Option<Instant> = None;
     while !quit {
-        let mut timeout = RUNNER.with(|r| {
-            let g = r.borrow();
-            let r = g.as_ref().expect("the runner is installed before this loop and taken after it");
+        let mut timeout = CTX.with(|c| {
+            let g = c.borrow();
+            let r = g.runner.as_ref().expect("the runner is installed before this loop and taken after it");
             // Pending paint is retained while minimized, but is not runnable work.
             let can_draw = runner::Host::visible(&r.host);
             r.pacer.timeout(&r.ui, runner::Host::now(&r.host), can_draw, queued())
@@ -1200,7 +1263,7 @@ fn host_loop(made: Made, make: impl FnOnce(&mut Ui) -> Box<dyn App>) -> Result<(
         step_now();
         if !overlay && start_trim.is_none() && is_iconic(hwnd) {
             let (now, ws) = (Instant::now(), working_set());
-            if MINIMIZE_TRIMMED.with(|t| t.take()) {
+            if CTX.with(|c| std::mem::take(&mut c.borrow_mut().minimize_trimmed)) {
                 settle_at = Some(now + SETTLED);
             } else if settle_at.is_some_and(|t| now >= t) {
                 settle_at = None;
@@ -1210,7 +1273,7 @@ fn host_loop(made: Made, make: impl FnOnce(&mut Ui) -> Box<dyn App>) -> Result<(
             }
         }
     }
-    let r = RUNNER.with(|r| r.borrow_mut().take());
+    let r = CTX.with(|c| c.borrow_mut().runner.take());
     if let Some(r) = r {
         drop(r);
     }
@@ -1266,11 +1329,6 @@ pub(super) fn monitor_of(hwnd: HWND) -> HMONITOR {
     unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
 }
 
-thread_local! {
-    /// The window trimmed as it went down (`Msg::Size`); the loop measures its settled level.
-    static MINIMIZE_TRIMMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// The process's working set, bytes.
 fn working_set() -> usize {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -1318,7 +1376,7 @@ fn reachable(b: &super::Bounds) -> bool {
 /// minimized, else the one it had (`was`), with whether it is maximized.
 fn bounds_of(hwnd: HWND, was: Option<super::Bounds>) -> Option<super::Bounds> {
     let maximized = is_zoomed(hwnd);
-    if is_iconic(hwnd) {
+    if is_iconic(hwnd) || CTX.with(|c| c.borrow().fullscreen) {
         return was;
     }
     if maximized {
@@ -1348,7 +1406,7 @@ fn open_window(opts: &Options, composition: bool) -> Result<HWND, String> {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hi,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hCursor: system_cursor(Cursor::Arrow),
             hIcon: LoadIconW(hi, PCWSTR(1 as _)).unwrap_or_default(),
             lpszClassName: w!("NovaUI"),
             ..Default::default()
@@ -1426,7 +1484,7 @@ impl runner::Host for Host {
     /// size/move loop (waiting there would hold the border), and a minimised window's.
     fn live(&self) -> bool {
         let sizing = viewport_queued();
-        sizing || IN_SIZEMOVE.with(Cell::get) || is_iconic(self.hwnd)
+        sizing || CTX.with(|c| c.borrow().in_sizemove) || is_iconic(self.hwnd)
     }
 
     fn events(&mut self, ui: &mut Ui, _app: &mut dyn App, pacer: &mut Pacer) {
@@ -1489,7 +1547,7 @@ impl runner::Host for Host {
         if minimized_now && !self.overlay {
             self.be.trim();
             trim_working_set();
-            MINIMIZE_TRIMMED.with(|t| t.set(true));
+            CTX.with(|c| c.borrow_mut().minimize_trimmed = true);
         }
         // An ordinary window's bounds, for the app to keep (`Window::bounds`).
         if !self.overlay && (moved || resized.is_some()) {
@@ -1562,7 +1620,7 @@ impl runner::Host for Host {
         }
         if let Some(t) = req.title {
             if let Some(a) = &mut self.access {
-                a.title = t.clone();
+                a.set_title(t.clone());
             }
             let t = wide(&t);
             // SAFETY: `t` is NUL-terminated and outlives the call, which copies it.
@@ -1582,29 +1640,42 @@ impl runner::Host for Host {
 
     fn cursor_and_ime(&mut self, ui: &Ui) {
         let hwnd = self.hwnd;
-        CURSOR.with(|c| *c.borrow_mut() = ui.cursor);
+        CTX.with(|c| c.borrow_mut().cursor = ui.effective_cursor());
         // The IME composes only into a text field: elsewhere its context is detached, so keys
         // reach the app's shortcuts (Space, arrows) instead of the IME.
-        if IME_ON.with(|c| c.replace(ui.ime_on())) != ui.ime_on() {
-            ime_enable(hwnd, ui.ime_on());
+        if let Some(id) = ui.ime_target() {
+            // Re-enabling or switching focus between fields cancels any stale composition.
+            if self.last_ime_target != Some(Some(id)) {
+                ime_enable(hwnd, false);
+                ime_enable(hwnd, true);
+                self.last_ime_target = Some(Some(id));
+                self.last_ime_at = None;
+            }
+        } else if self.last_ime_target != Some(None) {
+            ime_enable(hwnd, false);
+            self.last_ime_target = Some(None);
+            self.last_ime_at = None;
         }
-        if let Some((x, y, h)) = ui.io.ime_at {
-            // The candidate window stands under the caret and never covers its line.
-            let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x, y }, rcArea: RECT::default() };
-            let cand = CANDIDATEFORM {
-                dwIndex: 0,
-                dwStyle: CFS_EXCLUDE,
-                ptCurrentPos: POINT { x, y: y + h },
-                rcArea: RECT { left: x, top: y, right: x + 1, bottom: y + h },
-            };
-            // SAFETY: the window's input context, taken and released here; the forms are live
-            // locals the IME copies.
-            unsafe {
-                let imc = ImmGetContext(hwnd);
-                if !imc.is_invalid() {
-                    let _ = ImmSetCompositionWindow(imc, &cf);
-                    let _ = ImmSetCandidateWindow(imc, &cand);
-                    let _ = ImmReleaseContext(hwnd, imc);
+        if ui.io.ime_at != self.last_ime_at {
+            self.last_ime_at = ui.io.ime_at;
+            if let Some((x, y, h)) = ui.io.ime_at {
+                // The candidate window stands under the caret and never covers its line.
+                let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x, y }, rcArea: RECT::default() };
+                let cand = CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_EXCLUDE,
+                    ptCurrentPos: POINT { x, y: y + h },
+                    rcArea: RECT { left: x, top: y, right: x + 1, bottom: y + h },
+                };
+                // SAFETY: the window's input context, taken and released here; the forms are live
+                // locals the IME copies.
+                unsafe {
+                    let imc = ImmGetContext(hwnd);
+                    if !imc.is_invalid() {
+                        let _ = ImmSetCompositionWindow(imc, &cf);
+                        let _ = ImmSetCandidateWindow(imc, &cand);
+                        let _ = ImmReleaseContext(hwnd, imc);
+                    }
                 }
             }
         }
@@ -1636,7 +1707,9 @@ impl runner::Host for Host {
         // immediate presents a second during a drag. A turn more than half a refresh after the
         // last present is a new refresh (the refresh thread's turns come one period apart, a
         // frame's own drawing time after it; a whole period here would skip every other one).
-        let modal_tick = !self.resizing && IN_SIZEMOVE.with(Cell::get);
+        let in_sizemove = CTX.with(|c| c.borrow().in_sizemove);
+        let pending_viewport = viewport_queued();
+        let modal_tick = !self.resizing && in_sizemove;
         let next_refresh = pacer.last_frame_at + pacer.period;
         let early = modal_tick && ui.now < next_refresh - 0.5 * pacer.period;
         let gated = modal_tick && (early || !self.be.frame_ready());
@@ -1644,7 +1717,6 @@ impl runner::Host for Host {
         // ShowWindow/fullscreen requests can synchronously enqueue another size while
         // this runner is borrowed. Process that final viewport before drawing, not an old
         // layout into a window whose native bounds have already changed.
-        let pending_viewport = viewport_queued();
         if is_iconic(self.hwnd) || gated || pending_viewport {
             return false;
         }
@@ -1657,7 +1729,7 @@ impl runner::Host for Host {
         if self.resizing && !self.be.frame_ready() {
             self.be.wait_frame();
         }
-        self.be.set_immediate(self.resizing || IN_SIZEMOVE.with(Cell::get));
+        self.be.set_immediate(self.resizing || in_sizemove);
         true
     }
 
@@ -1672,8 +1744,10 @@ impl runner::Host for Host {
             let pre = if self.composition { composed(self.backend, self.overlay) } else { None };
             Some(make_backend(self.backend, self.hwnd, w, h, pre))
         });
-        // The new backend starts SDR; the runner has everything drawn again after this.
-        self.be.set_output(self.hdr);
+        // The new backend starts SDR; sync `self.hdr` if HDR could not be re-enabled on it.
+        if !self.be.set_output(self.hdr) && self.hdr.is_some() {
+            self.hdr = None;
+        }
         true
     }
 
@@ -1854,12 +1928,39 @@ fn save_dialog(owner: HWND, name: &str, filters: &[(String, String)]) -> Option<
     }
 }
 
-thread_local! {
-    static IME_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+fn system_cursor(c: Cursor) -> HCURSOR {
+    use std::sync::OnceLock;
+    static CURSORS: OnceLock<[isize; 5]> = OnceLock::new();
+    let handles = CURSORS.get_or_init(|| {
+        // SAFETY: system cursor identifiers (`None` module), valid for the life of the process.
+        unsafe {
+            [IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS]
+                .map(|id| LoadCursorW(None, id).unwrap_or_default().0 as isize)
+        }
+    });
+    let idx = match c {
+        Cursor::Arrow => 0,
+        Cursor::Hand => 1,
+        Cursor::Text => 2,
+        Cursor::Grab | Cursor::Grabbing => 3,
+        Cursor::ScrollNS => 4,
+    };
+    HCURSOR(handles[idx] as _)
 }
 
-/// Attaches the window's default input context (a field has the focus) or detaches it.
+/// Attaches the window's default input context (a field has the focus) or cancels any active
+/// composition and detaches it.
 fn ime_enable(hwnd: HWND, on: bool) {
+    if !on {
+        // SAFETY: a handle; the context is released immediately after cancelling composition.
+        unsafe {
+            let imc = ImmGetContext(hwnd);
+            if !imc.is_invalid() {
+                let _ = ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                let _ = ImmReleaseContext(hwnd, imc);
+            }
+        }
+    }
     let flags = if on { IACE_DEFAULT } else { 0 };
     // SAFETY: a handle, a null context and flags; Windows keeps the window's default context.
     let _ = unsafe { ImmAssociateContextEx(hwnd, HIMC::default(), flags) };
@@ -1879,11 +1980,15 @@ pub fn set_clipboard_text(hwnd: HWND, s: &str) {
         let _ = EmptyClipboard();
         if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
             let p = GlobalLock(h) as *mut u16;
-            if !p.is_null() {
+            if p.is_null() {
+                let _ = GlobalFree(h);
+            } else {
                 std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
                 let _ = GlobalUnlock(h);
-                // The clipboard owns the memory once SetClipboardData succeeds.
-                let _ = SetClipboardData(13, HANDLE(h.0 as _));
+                // The clipboard owns the memory only when SetClipboardData succeeds.
+                if SetClipboardData(13, HANDLE(h.0 as _)).is_err() {
+                    let _ = GlobalFree(h);
+                }
             }
         }
         let _ = CloseClipboard();

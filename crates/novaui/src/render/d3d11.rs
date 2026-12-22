@@ -14,8 +14,18 @@ mod timing;
 use crate::geom::*;
 use crate::render::batch::{self as gpu, Batch, DepthMode, Inst, Tex as TexRef, INST_SIZE};
 use crate::render::primitive::*;
-use std::collections::HashMap;
 use windows::core::{Interface, PCSTR};
+
+type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+
+struct ImageEntry {
+    sdr: Tex,
+    hdr: Option<Tex>,
+}
+
+type DepthEntry = ((i32, i32), ID3D11Texture2D, ID3D11DepthStencilView, Option<Damage>);
+
+const MAX_DEPTHS: usize = 4;
 use windows::Win32::Foundation::{E_FAIL, E_POINTER, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
@@ -39,12 +49,14 @@ struct Tex {
 /// `SINGLETHREADED`), so the thread makes them with it directly; the UI thread takes them in
 /// at the start of a turn (`images_made`).
 struct Maker {
-    /// The image, its wake, and the headroom its HDR rendition is made for (an HDR output's).
-    jobs: std::sync::mpsc::Sender<(crate::image::ImageHandle, Wake, Option<f32>)>,
-    done: std::sync::mpsc::Receiver<(u32, Option<Made>)>,
-    /// Asked for and not taken in yet. An image freed meanwhile leaves the set, and its texture
-    /// is dropped when it comes.
-    making: std::collections::HashSet<u32>,
+    /// The image, its ticket generation, its wake, and the headroom its HDR rendition is made for.
+    jobs: std::sync::mpsc::Sender<(crate::image::ImageHandle, u64, Wake, Option<f32>)>,
+    done: std::sync::mpsc::Receiver<(u32, u64, Option<Made>)>,
+    /// Next ticket generation.
+    next_gen: u64,
+    /// Asked for and not taken in yet, paired with its ticket generation so a stale result from
+    /// an earlier headroom cannot replace a newer request.
+    making: HashMap<u32, u64>,
 }
 
 /// A texture the maker's thread made, and its HDR rendition's.
@@ -59,7 +71,7 @@ unsafe impl Send for FreeDevice {}
 
 impl Maker {
     fn start(dev: &ID3D11Device) -> Option<Maker> {
-        let (jobs, rx) = std::sync::mpsc::channel::<(crate::image::ImageHandle, Wake, Option<f32>)>();
+        let (jobs, rx) = std::sync::mpsc::channel::<(crate::image::ImageHandle, u64, Wake, Option<f32>)>();
         let (tx, done) = std::sync::mpsc::channel();
         let dev = FreeDevice(dev.clone());
         std::thread::Builder::new()
@@ -67,25 +79,52 @@ impl Maker {
             .spawn(move || {
                 let dev = dev;
                 // Ends when the backend (the sender) goes.
-                for (img, wake, headroom) in rx {
+                for (img, gen, wake, headroom) in rx {
                     let (w, h) = (img.width(), img.height());
                     let t = D3d11::image_tex(&dev.0, w, h, img.pixels())
                         .ok()
                         .map(|t| Made(t, headroom.and_then(|hr| hdr_tex(&dev.0, &img, hr))));
-                    if tx.send((img.id(), t)).is_err() {
+                    if tx.send((img.id(), gen, t)).is_err() {
                         return;
                     }
                     wake();
                 }
             })
             .ok()?;
-        Some(Maker { jobs, done, making: Default::default() })
+        Some(Maker { jobs, done, next_gen: 1, making: HashMap::default() })
+    }
+}
+
+/// Cached immediate-context pipeline bindings, kept across `draw()` calls and reset only on
+/// `ClearState` (`release_pools`). Raw COM pointer keys stay valid while bound because the
+/// device context retains a reference to every bound resource and view.
+#[derive(Default)]
+struct StateCache {
+    pipeline_bound: bool,
+    vb: usize,
+    rtv: usize,
+    dsv: usize,
+    viewport: (i32, i32),
+    scissor: Option<Rect>,
+    ps: usize,
+    ds: Option<DepthMode>,
+    blend: Option<bool>,
+    srv2: usize,
+    srv3: usize,
+    srv5: usize,
+    cb: Option<[u32; 4]>,
+}
+
+impl StateCache {
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
 pub struct D3d11 {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
+    state: StateCache,
     vs: ID3D11VertexShader,
     /// One per program; `None` for an image effect that did not compile (its draws are skipped).
     ps: Vec<Option<ID3D11PixelShader>>,
@@ -109,12 +148,12 @@ pub struct D3d11 {
     canvas: Tex,
     layers: HashMap<u32, Tex>,
     /// Depth buffers (`D16_UNORM`) keyed by exact physical `(w, h)` to match the bound RTV
-    /// (D3D11 requires equal RTV/DSV dimensions); created lazily on depth-enabled draws and
-    /// cleared in `trim`.
-    depths: HashMap<(i32, i32), (ID3D11Texture2D, ID3D11DepthStencilView)>,
-    images: HashMap<u32, Tex>,
-    /// Images' HDR renditions (half floats), made on an HDR output for images with a gain map.
-    hdr_images: HashMap<u32, Tex>,
+    /// (D3D11 requires equal RTV/DSV dimensions); created lazily on depth-enabled draws, capped at
+    /// `MAX_DEPTHS`, and cleared in `trim`. Each entry tracks written regions since its last full
+    /// clear (`None` means uninitialized and must be cleared before use).
+    depths: Vec<DepthEntry>,
+    /// Uploaded images: SDR texture paired with its optional HDR rendition on HDR outputs.
+    images: HashMap<u32, ImageEntry>,
     /// The output is HDR: targets are `fmt` (half floats), the swap chain scRGB.
     hdr: Option<HdrOutput>,
     /// The canvas's, layers' and blur chain's format.
@@ -130,6 +169,9 @@ pub struct D3d11 {
     present_damage: Damage,
     present_rects: Vec<RECT>,
     present_insts: Vec<Inst>,
+    /// Cached HDR swap chain back-buffer RTVs keyed by `ID3D11Texture2D` pointer (cleared before
+    /// `ResizeBuffers` and when the swap chain is replaced).
+    present_rtvs: Vec<(usize, ID3D11RenderTargetView)>,
     swap: Option<IDXGISwapChain1>,
     /// The swap chain's buffer size: the window's client size for a window swap chain; at least
     /// that for a composition one (`composition_size`).
@@ -137,13 +179,13 @@ pub struct D3d11 {
     /// Frames reach the screen through DirectComposition (`compose`), else through a swap chain
     /// on the window (`attach`).
     comp: Option<Composition>,
-    /// The swap chain's buffers were made again and nothing has been presented into them yet:
-    /// `end_frame` presents the canvas.
-    unshown: bool,
+    /// Swap chain presentation state: brand-new unshown buffers, full-canvas next present, or
+    /// incremental damage carrying the previous frame's dirty rectangles.
+    present: PresentState,
     /// A texture was released this frame: flush so the driver frees it now (D3D11 destroys
     /// lazily; without a flush a drag through many sizes kept every freed buffer alive).
     released: bool,
-    latency: Option<HANDLE>,
+    latency: Option<Event>,
     /// Signals of the frame-latency object not yet consumed: one per present (and one for the
     /// swap chain's start). The object is a semaphore released as each present retires; a
     /// present made without a wait (a live resize frame) still releases it. Consuming only one
@@ -155,8 +197,6 @@ pub struct D3d11 {
     presented_at: std::time::Instant,
     /// The GPU's time per frame, while a trace asks (`gpu_frames`).
     timing: timing::Timing,
-    first_present: bool,
-    prev_damage: Vec<Rect>,
     adapter: String,
     lost: bool,
     immediate: bool,
@@ -165,6 +205,16 @@ pub struct D3d11 {
     ch: i32,
     /// `finish`'s wait (made on first use).
     completion: Option<Completion>,
+}
+
+/// Swap chain presentation state for flip-model damage tracking.
+enum PresentState {
+    /// Swap chain buffers were just (re)allocated and have not been presented into yet.
+    Unshown,
+    /// Buffers are shown, but the next present must copy the whole canvas.
+    NeedFull,
+    /// Normal flip-model damage tracking with the previous frame's dirty rectangles.
+    Incremental(Vec<Rect>),
 }
 
 /// How `finish` waits for the GPU: a fence whose completion sets an event the thread sleeps on
@@ -198,20 +248,27 @@ struct Composition {
 /// `DCompositionCreateDevice` (Windows 8+), looked up at run time: the binary starts where
 /// dcomp.dll is missing, and the caller presents through the window instead.
 fn dcomp_device(dxgi: &IDXGIDevice) -> windows::core::Result<IDCompositionDevice> {
+    use std::sync::OnceLock;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     type Create = unsafe extern "system" fn(
         *mut std::ffi::c_void,
         *const windows::core::GUID,
         *mut *mut std::ffi::c_void,
     ) -> windows::core::HRESULT;
-    // SAFETY: the module stays loaded for the process (never freed); the symbol is the documented
-    // export with the signature above; `out` receives an owned reference to the asked interface,
-    // which `from_raw` takes over.
+    static CREATE: OnceLock<Option<Create>> = OnceLock::new();
+    let create = *CREATE.get_or_init(|| {
+        // SAFETY: dcomp.dll stays loaded for the process (never freed); the symbol is the
+        // documented export with the signature above.
+        unsafe {
+            let lib = LoadLibraryW(windows::core::w!("dcomp.dll")).ok()?;
+            let f = GetProcAddress(lib, windows::core::s!("DCompositionCreateDevice"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(f))
+        }
+    });
+    let create = create.ok_or_else(|| failed("no DCompositionCreateDevice".into()))?;
+    // SAFETY: `create` is the resolved `DCompositionCreateDevice` export; `out` receives an
+    // owned reference to the asked interface, which `from_raw` takes over.
     unsafe {
-        let lib = LoadLibraryW(windows::core::w!("dcomp.dll"))?;
-        let f = GetProcAddress(lib, windows::core::s!("DCompositionCreateDevice"))
-            .ok_or_else(|| failed("no DCompositionCreateDevice".into()))?;
-        let create: Create = std::mem::transmute(f);
         let mut out = std::ptr::null_mut();
         create(dxgi.as_raw(), &IDCompositionDevice::IID, &mut out).ok()?;
         if out.is_null() {
@@ -251,9 +308,16 @@ fn monitor_size(hwnd: HWND) -> (i32, i32) {
 /// `img`'s HDR rendition for `headroom` as a half-float texture; `None` without a gain map.
 fn hdr_tex(dev: &ID3D11Device, img: &crate::image::ImageHandle, headroom: f32) -> Option<Tex> {
     let px = img.hdr_pixels(headroom)?;
-    let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+    #[cfg(target_endian = "little")]
+    let bytes: &[u8] =
+        // SAFETY: `u16` has no padding or invalid bit patterns; its byte length is `len * 2`.
+        unsafe { std::slice::from_raw_parts(px.as_ptr().cast::<u8>(), std::mem::size_of_val(px.as_slice())) };
+    #[cfg(not(target_endian = "little"))]
+    let bytes_owned: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+    #[cfg(not(target_endian = "little"))]
+    let bytes: &[u8] = &bytes_owned;
     let w = img.width();
-    D3d11::tex(dev, w, img.height(), DXGI_FORMAT_R16G16B16A16_FLOAT, false, Some((&bytes, (w * 8) as u32))).ok()
+    D3d11::tex(dev, w, img.height(), DXGI_FORMAT_R16G16B16A16_FLOAT, false, Some((bytes, (w * 8) as u32))).ok()
 }
 
 /// Whether `t` is reused for a `w`×`h` target (`batch::fits`).
@@ -534,8 +598,9 @@ impl D3d11 {
             dev.CreateSamplerState(&sd, Some(&mut samp_lin))?;
             let cbd = D3D11_BUFFER_DESC {
                 ByteWidth: 16,
-                Usage: D3D11_USAGE_DEFAULT,
+                Usage: D3D11_USAGE_DYNAMIC,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                 ..Default::default()
             };
             let mut cb = None;
@@ -547,6 +612,7 @@ impl D3d11 {
             Ok(D3d11 {
                 dev,
                 ctx,
+                state: StateCache::default(),
                 vs: made(vs)?,
                 ps,
                 effects: 0,
@@ -564,10 +630,9 @@ impl D3d11 {
                 atlas,
                 slug: None,
                 canvas,
-                layers: HashMap::new(),
-                depths: HashMap::new(),
-                images: HashMap::new(),
-                hdr_images: HashMap::new(),
+                layers: HashMap::default(),
+                depths: Vec::new(),
+                images: HashMap::default(),
                 hdr: None,
                 fmt: DXGI_FORMAT_R8G8B8A8_UNORM,
                 present_ps: made(present_ps)?,
@@ -578,17 +643,16 @@ impl D3d11 {
                 present_damage: Damage::default(),
                 present_rects: Vec::new(),
                 present_insts: Vec::new(),
+                present_rtvs: Vec::new(),
                 swap: None,
                 comp: None,
-                unshown: false,
+                present: PresentState::NeedFull,
                 latency: None,
                 swap_wh: (0, 0),
                 released: false,
                 owed: 0,
                 presented_at: std::time::Instant::now(),
                 timing: Default::default(),
-                first_present: true,
-                prev_damage: Vec::new(),
                 adapter,
                 lost: false,
                 immediate: false,
@@ -671,11 +735,11 @@ impl D3d11 {
         Self::tex(&self.dev, gpu::bucket(w), gpu::bucket(h), self.fmt, true, None)
     }
 
-    /// Returns a `D16_UNORM` depth-stencil view of exact physical size `(w, h)`, creating and
-    /// caching it lazily on first use.
-    fn depth_view(&mut self, w: i32, h: i32) -> Option<ID3D11DepthStencilView> {
-        if let Some((_, dsv)) = self.depths.get(&(w, h)) {
-            return Some(dsv.clone());
+    /// Returns the index and `D16_UNORM` depth-stencil view of exact physical size `(w, h)`,
+    /// creating and caching it lazily on first use.
+    fn depth_view(&mut self, w: i32, h: i32) -> Option<(usize, ID3D11DepthStencilView)> {
+        if let Some((idx, (_, _, dsv, _))) = self.depths.iter().enumerate().find(|(_, &(wh, _, _, _))| wh == (w, h)) {
+            return Some((idx, dsv.clone()));
         }
         let d = D3D11_TEXTURE2D_DESC {
             Width: w.max(1) as u32,
@@ -697,8 +761,19 @@ impl D3d11 {
             let mut dsv = None;
             self.dev.CreateDepthStencilView(&tex, None, Some(&mut dsv)).ok()?;
             let dsv = made(dsv).ok()?;
-            self.depths.insert((w, h), (tex, dsv.clone()));
-            Some(dsv)
+            if self.depths.len() >= MAX_DEPTHS {
+                self.prune_depths();
+            }
+            if self.depths.len() >= MAX_DEPTHS {
+                let (_, _, evicted, _) = self.depths.remove(0);
+                if self.state.dsv == evicted.as_raw() as usize {
+                    self.unbind_targets();
+                }
+                self.released = true;
+            }
+            let idx = self.depths.len();
+            self.depths.push(((w, h), tex, dsv.clone(), None));
+            Some((idx, dsv))
         }
     }
 
@@ -707,7 +782,18 @@ impl D3d11 {
         let prev = self.depths.len();
         let (cw, ch) = (self.canvas.w, self.canvas.h);
         let layers = &self.layers;
-        self.depths.retain(|&(dw, dh), _| (dw == cw && dh == ch) || layers.values().any(|l| l.w == dw && l.h == dh));
+        let bound_dsv = self.state.dsv;
+        let mut unbind = false;
+        self.depths.retain(|&((dw, dh), _, ref dsv, _)| {
+            let keep = (dw == cw && dh == ch) || layers.values().any(|l| l.w == dw && l.h == dh);
+            if !keep && bound_dsv != 0 && dsv.as_raw() as usize == bound_dsv {
+                unbind = true;
+            }
+            keep
+        });
+        if unbind {
+            self.unbind_targets();
+        }
         if self.depths.len() < prev {
             self.released = true;
         }
@@ -724,9 +810,10 @@ impl D3d11 {
         } else {
             (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
         };
-        // SAFETY: the immediate context through `&mut self`; unbinding first leaves no reference
-        // to the buffers ResizeBuffers releases (`present` holds none past its call).
-        unsafe { self.ctx.OMSetRenderTargets(None, None) };
+        self.present_rtvs.clear();
+        // Unbinding and clearing cached back-buffer RTVs first leaves no reference to the buffers
+        // ResizeBuffers releases.
+        self.unbind_targets();
         let (bw, bh) = self.swap_wh;
         // SAFETY: our swap chain, no buffer of it bound or held.
         let r = unsafe {
@@ -754,9 +841,9 @@ impl D3d11 {
     /// Takes the latency object's signals now: presents the buffers' remaking discarded never
     /// release theirs (`size_swap`).
     fn drain_latency(&mut self) {
-        if let Some(h) = self.latency {
+        if let Some(h) = &self.latency {
             // SAFETY: the swap chain's own latency handle, alive with `self.swap`.
-            while unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h, 0, false) }
+            while unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h.0, 0, false) }
                 == windows::Win32::Foundation::WAIT_OBJECT_0
             {}
         }
@@ -780,50 +867,193 @@ impl D3d11 {
             return;
         };
         let (bw, bh) = self.swap_wh;
-        // SAFETY: the immediate context through `&mut self` on this thread; the view is made of
-        // the swap chain's current back buffer and released before the present; `g` is the
-        // constant buffer's 16 bytes; `count` instances were just uploaded at `start`.
-        unsafe {
+        let bb_key = bb.as_raw() as usize;
+        let rtv = if let Some((_, cached)) = self.present_rtvs.iter().find(|(k, _)| *k == bb_key) {
+            cached.clone()
+        } else {
             let mut rtv = None;
-            if let Err(e) = self.dev.CreateRenderTargetView(bb, None, Some(&mut rtv)) {
+            // SAFETY: `self.dev` is our device and `bb` a back buffer of our swap chain.
+            if let Err(e) = unsafe { self.dev.CreateRenderTargetView(bb, None, Some(&mut rtv)) } {
                 self.check(Err(e));
                 return;
             }
-            let ctx = self.ctx.clone();
-            let g = [bw as f32, bh as f32, 0.0, 0.0];
-            ctx.UpdateSubresource(&self.cb, 0, None, g.as_ptr() as _, 0, 0);
-            ctx.PSSetShaderResources(1, Some(&[None, None, None]));
-            ctx.OMSetRenderTargets(Some(&[rtv]), None);
-            ctx.RSSetViewports(Some(&[viewport(bw, bh)]));
-            ctx.RSSetScissorRects(Some(&[RECT { left: 0, top: 0, right: bw, bottom: bh }]));
-            self.bind_quads(&ctx);
-            ctx.OMSetDepthStencilState(&self.ds_off, 0);
-            ctx.OMSetBlendState(None, None, 0xffff_ffff);
-            ctx.PSSetShader(&self.present_ps, None);
-            ctx.PSSetShaderResources(1, Some(&[Some(self.atlas.srv.clone()), Some(self.canvas.srv.clone()), None]));
-            ctx.DrawInstanced(4, count, 0, start);
-            ctx.PSSetShaderResources(1, Some(&[None, None, None]));
-            ctx.OMSetRenderTargets(None, None);
+            let Ok(rtv) = made(rtv) else { return };
+            if self.present_rtvs.len() >= 2 {
+                self.present_rtvs.remove(0);
+            }
+            self.present_rtvs.push((bb_key, rtv.clone()));
+            rtv
+        };
+        let canvas_srv = self.canvas.srv.clone();
+        let present_ps = self.present_ps.clone();
+        self.set_cb([bw as f32, bh as f32, 0.0, 0.0]);
+        self.ensure_pipeline();
+        self.bind_targets(Some(&rtv), None);
+        self.set_viewport(bw, bh);
+        self.set_scissor(Rect::new(0, 0, bw, bh));
+        self.set_depth(DepthMode::Off);
+        self.set_blend(false);
+        self.set_ps(&present_ps);
+        self.set_srvs23(Some(&canvas_srv), None);
+        // SAFETY: the immediate context through `&mut self` on this thread; `count` instances were
+        // just uploaded at `start`; `bb`'s RTV and `canvas` SRV are released before `Present1`.
+        unsafe {
+            self.ctx.DrawInstanced(4, count, 0, start);
+        }
+        self.clear_srvs23();
+        self.unbind_targets();
+    }
+
+    /// Updates the dynamic constant buffer when its 16-byte payload differs from the cached value.
+    fn set_cb(&mut self, g: [f32; 4]) {
+        let bits = g.map(f32::to_bits);
+        if self.state.cb == Some(bits) {
+            return;
+        }
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `self.cb` is a 16-byte `D3D11_USAGE_DYNAMIC` buffer with `CPU_ACCESS_WRITE`;
+        // `WRITE_DISCARD` returns writable storage for 16 bytes, unmapped before returning.
+        unsafe {
+            if self.ctx.Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).is_ok() {
+                std::ptr::copy_nonoverlapping(g.as_ptr() as *const u8, m.pData as *mut u8, 16);
+                self.ctx.Unmap(&self.cb, 0);
+                self.state.cb = Some(bits);
+            }
         }
     }
-    /// Binds the instanced-quad pipeline every draw uses: rasterizer, topology, input layout,
-    /// the instance buffer, the vertex shader, the constants, and the linear sampler.
-    ///
-    /// # Safety
-    /// `ctx` is the immediate context, used only through `&mut self` on this thread.
-    unsafe fn bind_quads(&self, ctx: &ID3D11DeviceContext) {
-        // SAFETY: the caller's; stride and offset are live locals.
+
+    /// Binds the constant instanced-quad pipeline state (RS, topology, input layout, VS, cb slot
+    /// 0, linear sampler slot 4, atlas SRV slot 1) once per `ClearState`, and rebinds the vertex
+    /// buffer only when it has been replaced.
+    fn ensure_pipeline(&mut self) {
+        // SAFETY: the immediate context, used only through `&mut self` on this thread; stride and
+        // offset are live locals.
         unsafe {
-            ctx.RSSetState(&self.raster);
-            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            ctx.IASetInputLayout(&self.layout);
-            let stride = INST_SIZE as u32;
-            let offset = 0u32;
-            ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vb.clone())), Some(&stride), Some(&offset));
-            ctx.VSSetShader(&self.vs, None);
-            ctx.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            ctx.PSSetSamplers(4, Some(&[Some(self.samp_lin.clone())]));
+            if !self.state.pipeline_bound {
+                self.ctx.RSSetState(&self.raster);
+                self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                self.ctx.IASetInputLayout(&self.layout);
+                self.ctx.VSSetShader(&self.vs, None);
+                self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                self.ctx.PSSetSamplers(4, Some(&[Some(self.samp_lin.clone())]));
+                self.ctx.PSSetShaderResources(1, Some(&[Some(self.atlas.srv.clone())]));
+                self.state.pipeline_bound = true;
+            }
+            let vb_key = self.vb.as_raw() as usize;
+            if self.state.vb != vb_key {
+                let stride = INST_SIZE as u32;
+                let offset = 0u32;
+                self.ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vb.clone())), Some(&stride), Some(&offset));
+                self.state.vb = vb_key;
+            }
+        }
+    }
+
+    fn unbind_targets(&mut self) {
+        if self.state.rtv != 0 || self.state.dsv != 0 {
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.OMSetRenderTargets(None, None) };
+            self.state.rtv = 0;
+            self.state.dsv = 0;
+        }
+    }
+
+    fn clear_srvs23(&mut self) {
+        if self.state.srv2 != 0 || self.state.srv3 != 0 {
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.PSSetShaderResources(2, Some(&[None, None])) };
+            self.state.srv2 = 0;
+            self.state.srv3 = 0;
+        }
+    }
+
+    fn bind_targets(&mut self, rtv: Option<&ID3D11RenderTargetView>, dsv: Option<&ID3D11DepthStencilView>) {
+        let rtv_key = rtv.map_or(0, |r| r.as_raw() as usize);
+        let dsv_key = dsv.map_or(0, |d| d.as_raw() as usize);
+        if self.state.rtv == rtv_key && self.state.dsv == dsv_key {
+            return;
+        }
+        // Clear dynamic SRV slots 2–3 when switching RTV to avoid RTV/SRV hazards while keeping
+        // the immutable atlas SRV bound in slot 1.
+        if self.state.rtv != rtv_key {
+            self.clear_srvs23();
+        }
+        // SAFETY: the immediate context through `&mut self` on this thread; `dsv`, when present,
+        // matches the bound RTV's dimensions.
+        unsafe {
+            match rtv {
+                Some(r) => self.ctx.OMSetRenderTargets(Some(&[Some(r.clone())]), dsv),
+                None => self.ctx.OMSetRenderTargets(None, dsv),
+            }
+        }
+        self.state.rtv = rtv_key;
+        self.state.dsv = dsv_key;
+    }
+
+    fn set_viewport(&mut self, w: i32, h: i32) {
+        if self.state.viewport != (w, h) {
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.RSSetViewports(Some(&[viewport(w, h)])) };
+            self.state.viewport = (w, h);
+        }
+    }
+
+    fn set_scissor(&mut self, r: Rect) {
+        if self.state.scissor != Some(r) {
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.RSSetScissorRects(Some(&[rect_of(r)])) };
+            self.state.scissor = Some(r);
+        }
+    }
+
+    fn set_depth(&mut self, dm: DepthMode) {
+        if self.state.ds != Some(dm) {
+            let ds = match dm {
+                DepthMode::Off => &self.ds_off,
+                DepthMode::Write => &self.ds_write,
+                DepthMode::Test => &self.ds_test,
+            };
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.OMSetDepthStencilState(ds, 0) };
+            self.state.ds = Some(dm);
+        }
+    }
+
+    fn set_blend(&mut self, blend: bool) {
+        if self.state.blend != Some(blend) {
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.OMSetBlendState(blend.then_some(&self.blend_over), None, 0xffff_ffff) };
+            self.state.blend = Some(blend);
+        }
+    }
+
+    fn set_ps(&mut self, ps: &ID3D11PixelShader) {
+        let key = ps.as_raw() as usize;
+        if self.state.ps != key {
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.PSSetShader(ps, None) };
+            self.state.ps = key;
+        }
+    }
+
+    fn set_srvs23(&mut self, a: Option<&ID3D11ShaderResourceView>, b: Option<&ID3D11ShaderResourceView>) {
+        let ak = a.map_or(0, |s| s.as_raw() as usize);
+        let bk = b.map_or(0, |s| s.as_raw() as usize);
+        if self.state.srv2 != ak || self.state.srv3 != bk {
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.PSSetShaderResources(2, Some(&[a.cloned(), b.cloned()])) };
+            self.state.srv2 = ak;
+            self.state.srv3 = bk;
+        }
+    }
+
+    fn set_srv5(&mut self, s: Option<&ID3D11ShaderResourceView>) {
+        let key = s.map_or(0, |v| v.as_raw() as usize);
+        if self.state.srv5 != key {
+            // SAFETY: the immediate context through `&mut self` on this thread.
+            unsafe { self.ctx.PSSetShaderResources(5, Some(&[s.cloned()])) };
+            self.state.srv5 = key;
         }
     }
 
@@ -877,11 +1107,13 @@ impl D3d11 {
     /// object owes the swap chain's start signal, and the first present is whole.
     fn adopt_swap(&mut self, sc: IDXGISwapChain1, sc2: &IDXGISwapChain2, bw: i32, bh: i32) {
         // SAFETY: the swap chain was just made on this thread; its latency handle is kept with it.
-        self.latency = Some(unsafe { sc2.GetFrameLatencyWaitableObject() });
+        let h = unsafe { sc2.GetFrameLatencyWaitableObject() };
+        self.latency = (!h.0.is_null()).then_some(Event(h));
         self.owed = 1;
+        self.present_rtvs.clear();
         self.swap = Some(sc);
         self.swap_wh = (bw, bh);
-        self.first_present = true;
+        self.present = PresentState::NeedFull;
     }
 
     /// Composition mode, second half: shows the visual in `hwnd` (made with
@@ -928,9 +1160,10 @@ impl D3d11 {
             return;
         };
         if (bw, bh) != self.swap_wh {
-            // SAFETY: the immediate context through `&mut self`; unbinding first leaves no
-            // reference to the buffers ResizeBuffers releases.
-            unsafe { self.ctx.OMSetRenderTargets(None, None) };
+            self.present_rtvs.clear();
+            // Unbinding and clearing cached back-buffer RTVs first leaves no reference to the
+            // buffers ResizeBuffers releases.
+            self.unbind_targets();
             // SAFETY: our swap chain, no buffer of it bound or held (just unbound).
             let r = unsafe {
                 sc.ResizeBuffers(
@@ -941,7 +1174,11 @@ impl D3d11 {
                     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 )
             };
+            let ok = r.is_ok();
             self.check(r);
+            if !ok {
+                return;
+            }
             self.swap_wh = (bw, bh);
             self.buffers_remade();
         }
@@ -960,15 +1197,17 @@ impl D3d11 {
     /// was held still). What has been released is consumed now; the count starts again from the
     /// next present.
     fn buffers_remade(&mut self) {
+        self.present_rtvs.clear();
         self.released = true;
-        self.unshown = true;
+        self.present = PresentState::Unshown;
         self.drain_latency();
     }
 
     /// The next present shows the whole canvas, not damage.
     fn show_whole(&mut self) {
-        self.first_present = true;
-        self.prev_damage.clear();
+        if !matches!(self.present, PresentState::Unshown) {
+            self.present = PresentState::NeedFull;
+        }
     }
 
     /// Window mode: flip-model swap chain with a frame-latency waitable object.
@@ -1011,12 +1250,12 @@ impl D3d11 {
         }
     }
 
-    fn srv(&self, t: TexRef) -> Option<ID3D11ShaderResourceView> {
+    fn srv(&self, t: TexRef) -> Option<&ID3D11ShaderResourceView> {
         match t {
             TexRef::None => None,
-            TexRef::Layer(id) => self.layers.get(&id).map(|t| t.srv.clone()),
-            TexRef::Image(id) => self.images.get(&id).map(|t| t.srv.clone()),
-            TexRef::ImageHdr(id) => self.hdr_images.get(&id).or_else(|| self.images.get(&id)).map(|t| t.srv.clone()),
+            TexRef::Layer(id) => self.layers.get(&id).map(|t| &t.srv),
+            TexRef::Image(id) => self.images.get(&id).map(|e| &e.sdr.srv),
+            TexRef::ImageHdr(id) => self.images.get(&id).map(|e| &e.hdr.as_ref().unwrap_or(&e.sdr).srv),
         }
     }
 
@@ -1059,76 +1298,69 @@ impl D3d11 {
                 }
             }
         }
-        let ctx = self.ctx.clone();
+        // Upload all Kawase passes and the final material instance in one ring append.
+        let mut pass_insts = [Inst::default(); 13];
+        let mut pass_count = 0usize;
+        for (from, to, _) in kawase_passes(levels) {
+            pass_insts[pass_count] = gpu::kawase_pass(sizes, from, to);
+            pass_count += 1;
+        }
+        pass_insts[pass_count] = *i;
+        let Some(start) = self.upload_ring(&pass_insts[..=pass_count]) else {
+            return;
+        };
         let b = box_of(region);
+        self.clear_srvs23();
+        self.unbind_targets();
         // SAFETY: the immediate context, used only through `&mut self` on this thread; `b` lies
         // inside the target (`region` is clipped to it) and level 0 was grown to hold it.
         unsafe {
-            ctx.OMSetRenderTargets(None, None);
-            ctx.CopySubresourceRegion(&self.blur[0].tex, 0, 0, 0, 0, &src, 0, Some(&b));
+            self.ctx.CopySubresourceRegion(&self.blur[0].tex, 0, 0, 0, 0, &src, 0, Some(&b));
         }
         // The passes: one full-level quad each, no blending.
-        for (from, to, up) in kawase_passes(levels) {
+        for (idx, (from, to, up)) in kawase_passes(levels).enumerate() {
             let (w, h) = sizes[to];
             let kind = if up { gpu::K_UP } else { gpu::K_DOWN };
-            self.draw_one(&gpu::kawase_pass(sizes, from, to), to, w, h, kind, from);
+            self.draw_one_at(start + idx as u32, to, w, h, kind, from);
         }
         // Back to the target; the material reads level 0 at (p - region origin).
-        let g = [tw as f32, th as f32, region.x as f32, region.y as f32];
-        // SAFETY: the immediate context as above; `g` is the constant buffer's 16 bytes; `dsv`,
-        // when present, matches `(tw, th)` (created for this target by `draw`).
+        let blur0_srv = self.blur[0].srv.clone();
+        let backdrop_ps = self.builtin(gpu::K_BACKDROP).clone();
+        self.bind_targets(rtv_target.as_ref(), dsv);
+        self.set_depth(DepthMode::Off);
+        self.set_viewport(tw, th);
+        self.set_scissor(clip);
+        self.set_cb([tw as f32, th as f32, region.x as f32, region.y as f32]);
+        self.set_blend(true);
+        self.set_ps(&backdrop_ps);
+        self.set_srvs23(Some(&blur0_srv), None);
+        // SAFETY: the immediate context as above; the material instance was uploaded at
+        // `start + pass_count`.
         unsafe {
-            ctx.PSSetShaderResources(1, Some(&[None, None, None]));
-            ctx.OMSetRenderTargets(Some(&[rtv_target]), dsv);
-            ctx.OMSetDepthStencilState(&self.ds_off, 0);
-            ctx.RSSetViewports(Some(&[viewport(tw, th)]));
-            ctx.RSSetScissorRects(Some(&[rect_of(clip)]));
-            ctx.UpdateSubresource(&self.cb, 0, None, g.as_ptr() as _, 0, 0);
-        }
-        if let Some(start) = self.upload_ring(std::slice::from_ref(i)) {
-            // SAFETY: the immediate context as above; one instance was just uploaded at `start`.
-            unsafe {
-                ctx.OMSetBlendState(&self.blend_over, None, 0xffff_ffff);
-                ctx.PSSetShader(self.builtin(gpu::K_BACKDROP), None);
-                ctx.PSSetShaderResources(
-                    1,
-                    Some(&[Some(self.atlas.srv.clone()), Some(self.blur[0].srv.clone()), None]),
-                );
-                ctx.DrawInstanced(4, 1, 0, start);
-            }
+            self.ctx.DrawInstanced(4, 1, 0, start + pass_count as u32);
         }
         // Restore `draw`'s constants; its instances remain live in the ring buffer.
-        let g = [tw as f32, th as f32, 0.0, 0.0];
-        // SAFETY: the immediate context as above; `g` is the constant buffer's 16 bytes.
-        unsafe {
-            ctx.PSSetShaderResources(1, Some(&[None, None, None]));
-            ctx.UpdateSubresource(&self.cb, 0, None, g.as_ptr() as _, 0, 0);
-        }
+        self.set_cb([tw as f32, th as f32, 0.0, 0.0]);
     }
 
-    /// Draws one instance into blur level `to` (viewport w×h) reading level `from`.
-    fn draw_one(&mut self, inst: &Inst, to: usize, w: i32, h: i32, kind: u8, from: usize) {
-        let ctx = self.ctx.clone();
-        let g = [w as f32, h as f32, 0.0, 0.0];
-        // SAFETY: the immediate context, used only through `&mut self` on this thread; `g` is
-        // the constant buffer's 16 bytes.
+    /// Draws the already-uploaded instance at `start` into blur level `to` (viewport w×h) reading
+    /// level `from`.
+    fn draw_one_at(&mut self, start: u32, to: usize, w: i32, h: i32, kind: u8, from: usize) {
+        let to_rtv = self.blur[to].rtv.clone();
+        let from_srv = self.blur[from].srv.clone();
+        let ps = self.builtin(kind).clone();
+        self.bind_targets(to_rtv.as_ref(), None);
+        self.set_depth(DepthMode::Off);
+        self.set_cb([w as f32, h as f32, 0.0, 0.0]);
+        self.set_viewport(w, h);
+        self.set_scissor(Rect::new(0, 0, w, h));
+        self.set_blend(gpu::blends(kind));
+        self.set_ps(&ps);
+        self.set_srvs23(Some(&from_srv), None);
+        // SAFETY: the immediate context, used only through `&mut self` on this thread; one
+        // instance was already uploaded at `start`.
         unsafe {
-            ctx.PSSetShaderResources(1, Some(&[None, None, None]));
-            ctx.OMSetRenderTargets(Some(&[self.blur[to].rtv.clone()]), None);
-            ctx.OMSetDepthStencilState(&self.ds_off, 0);
-            ctx.UpdateSubresource(&self.cb, 0, None, g.as_ptr() as _, 0, 0);
-            ctx.RSSetViewports(Some(&[viewport(w, h)]));
-            ctx.RSSetScissorRects(Some(&[RECT { left: 0, top: 0, right: w, bottom: h }]));
-        }
-        let Some(start) = self.upload_ring(std::slice::from_ref(inst)) else {
-            return;
-        };
-        // SAFETY: the immediate context as above; one instance was just uploaded at `start`.
-        unsafe {
-            ctx.OMSetBlendState(gpu::blends(kind).then_some(&self.blend_over), None, 0xffff_ffff);
-            ctx.PSSetShader(self.builtin(kind), None);
-            ctx.PSSetShaderResources(1, Some(&[Some(self.atlas.srv.clone()), Some(self.blur[from].srv.clone()), None]));
-            ctx.DrawInstanced(4, 1, 0, start);
+            self.ctx.DrawInstanced(4, 1, 0, start);
         }
     }
 
@@ -1147,6 +1379,7 @@ impl D3d11 {
             // SAFETY: the immediate context, used only through `&mut self` on this thread;
             // stride and offset are live locals.
             unsafe { self.ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vb.clone())), Some(&stride), Some(&offset)) };
+            self.state.vb = self.vb.as_raw() as usize;
         } else if count > self.vb_cap.saturating_sub(self.vb_used) {
             self.vb_used = 0;
         }
@@ -1202,10 +1435,16 @@ impl Backend for D3d11 {
     }
     fn resize(&mut self, w: i32, h: i32) {
         if !fits(&self.canvas, w, h) {
-            if let Ok(t) = self.acquire_target(w, h) {
-                let old = std::mem::replace(&mut self.canvas, t);
-                self.retire_target(old);
-                self.prune_depths();
+            match self.acquire_target(w, h) {
+                Ok(t) => {
+                    let old = std::mem::replace(&mut self.canvas, t);
+                    self.retire_target(old);
+                    self.prune_depths();
+                }
+                Err(e) => {
+                    self.check(Err(e));
+                    return;
+                }
             }
         }
         self.cw = w;
@@ -1246,15 +1485,8 @@ impl Backend for D3d11 {
             return;
         }
         if self.slug.is_none() {
-            let zero = vec![0u8; crate::render::slug::SLUG_CAP * 16];
-            let Ok(t) = Self::tex(
-                &self.dev,
-                SLUG_TEX_W,
-                SLUG_TEX_H,
-                DXGI_FORMAT_R32G32B32A32_FLOAT,
-                false,
-                Some((&zero, (SLUG_TEX_W * 16) as u32)),
-            ) else {
+            let Ok(t) = Self::tex(&self.dev, SLUG_TEX_W, SLUG_TEX_H, DXGI_FORMAT_R32G32B32A32_FLOAT, false, None)
+            else {
                 return;
             };
             self.slug = Some(t);
@@ -1290,9 +1522,12 @@ impl Backend for D3d11 {
         }
     }
     fn image_upload(&mut self, id: u32, w: i32, h: i32, rgba: &[u8]) {
-        if let Ok(t) = Self::image_tex(&self.dev, w, h, rgba) {
-            if let Some(old) = self.images.insert(id, t) {
-                self.retire_target(old);
+        if let Ok(sdr) = Self::image_tex(&self.dev, w, h, rgba) {
+            if let Some(old) = self.images.insert(id, ImageEntry { sdr, hdr: None }) {
+                self.retire_target(old.sdr);
+                if old.hdr.is_some() {
+                    self.released = true;
+                }
             }
         }
     }
@@ -1304,37 +1539,38 @@ impl Backend for D3d11 {
             }
             let headroom = self.hdr.map(|o| o.headroom()).filter(|_| img.has_gain_map());
             if let Some(m) = &mut self.maker {
-                if m.jobs.send((img.clone(), wake.clone(), headroom)).is_ok() {
-                    m.making.insert(id);
+                let gen = m.next_gen;
+                m.next_gen = m.next_gen.wrapping_add(1).max(1);
+                if m.jobs.send((img.clone(), gen, wake.clone(), headroom)).is_ok() {
+                    m.making.insert(id, gen);
                     return;
                 }
             }
         }
-        self.image_upload(id, w, h, img.pixels());
-        if let Some(t) = self.hdr.and_then(|o| hdr_tex(&self.dev, img, o.headroom())) {
-            self.hdr_images.insert(id, t);
+        if let Ok(sdr) = Self::image_tex(&self.dev, w, h, img.pixels()) {
+            let hdr = self.hdr.and_then(|o| hdr_tex(&self.dev, img, o.headroom()));
+            if let Some(old) = self.images.insert(id, ImageEntry { sdr, hdr }) {
+                self.retire_target(old.sdr);
+                if old.hdr.is_some() {
+                    self.released = true;
+                }
+            }
         }
     }
     fn images_made(&mut self, made: &mut Vec<u32>) {
         let Some(m) = &mut self.maker else { return };
-        while let Ok((id, t)) = m.done.try_recv() {
-            if !m.making.remove(&id) {
+        while let Ok((id, gen, t)) = m.done.try_recv() {
+            if m.making.get(&id).copied() != Some(gen) {
                 continue;
             }
+            m.making.remove(&id);
             if let Some(Made(t, hdr)) = t {
-                // `retire_target`'s, written out: `m` holds the maker.
-                if self.images.insert(id, t).is_some() {
-                    self.released = true;
-                }
                 // Made for an output that is still HDR (a switch since has every image made
                 // again: `set_output`).
-                match hdr.filter(|_| self.hdr.is_some()) {
-                    Some(h) => {
-                        self.hdr_images.insert(id, h);
-                    }
-                    None => {
-                        self.hdr_images.remove(&id);
-                    }
+                let hdr = hdr.filter(|_| self.hdr.is_some());
+                // `retire_target`'s, written out: `m` holds the maker.
+                if self.images.insert(id, ImageEntry { sdr: t, hdr }).is_some() {
+                    self.released = true;
                 }
                 made.push(id);
             }
@@ -1345,9 +1581,11 @@ impl Backend for D3d11 {
             m.making.remove(&id);
         }
         if let Some(old) = self.images.remove(&id) {
-            self.retire_target(old);
+            self.retire_target(old.sdr);
+            if old.hdr.is_some() {
+                self.released = true;
+            }
         }
-        self.hdr_images.remove(&id);
     }
     fn set_output(&mut self, hdr: Option<HdrOutput>) -> bool {
         if hdr == self.hdr {
@@ -1364,7 +1602,10 @@ impl Backend for D3d11 {
         if half(&hdr) != self.fmt && !self.swap_format(hdr.is_some()) && hdr.is_some() {
             // The swap chain cannot show scRGB here: SDR, as it was.
             eprintln!("novaui[d3d11]: the swap chain cannot show scRGB; the output is drawn as SDR");
-            self.swap_format(false);
+            if !self.swap_format(false) {
+                self.lost = true;
+                return false;
+            }
             hdr = None;
         }
         if hdr == self.hdr {
@@ -1372,11 +1613,20 @@ impl Backend for D3d11 {
         }
         let fmt = half(&hdr);
         if fmt != self.fmt {
+            let old_fmt = self.fmt;
             self.fmt = fmt;
             // Targets in the new format; the tree allocates and draws them all again.
-            if let Ok(t) = self.acquire_target(self.cw, self.ch) {
-                let old = std::mem::replace(&mut self.canvas, t);
-                self.retire_target(old);
+            match self.acquire_target(self.cw, self.ch) {
+                Ok(t) => {
+                    let old = std::mem::replace(&mut self.canvas, t);
+                    self.retire_target(old);
+                }
+                Err(e) => {
+                    self.fmt = old_fmt;
+                    self.check(Err(e));
+                    self.lost = true;
+                    return false;
+                }
             }
             for (_, t) in std::mem::take(&mut self.layers) {
                 self.retire_target(t);
@@ -1388,15 +1638,19 @@ impl Backend for D3d11 {
         }
         self.hdr = hdr;
         // Renditions are made for one headroom: the tree uploads every image again.
-        self.hdr_images.clear();
+        for e in self.images.values_mut() {
+            if e.hdr.take().is_some() {
+                self.released = true;
+            }
+        }
         if let Some(m) = &mut self.maker {
             m.making.clear();
         }
-        self.first_present = true;
+        self.present = PresentState::NeedFull;
         true
     }
     fn end_frame(&mut self) {
-        if std::mem::take(&mut self.unshown) {
+        if matches!(self.present, PresentState::Unshown) {
             // New buffers hold nothing yet; the canvas holds the whole last frame.
             self.present(&[]);
         }
@@ -1407,8 +1661,12 @@ impl Backend for D3d11 {
         }
     }
     fn trim(&mut self) {
-        // Release cached depth buffers before trimming driver pools so idle memory shrinks back.
+        // Release cached depth buffers and blur scratch targets before trimming driver pools.
         self.depths.clear();
+        if !self.blur.is_empty() {
+            self.blur.clear();
+            self.released = true;
+        }
         // Released render targets stay in the driver's pools until it is told to let them go:
         // after a resize that ends smaller, the memory of the larger size is otherwise kept.
         self.release_pools();
@@ -1420,8 +1678,8 @@ impl Backend for D3d11 {
         }
     }
     fn release_pools(&mut self) {
-        // SAFETY: the immediate context through `&mut self`, on this thread; `draw` sets every
-        // state it uses again, so clearing it loses nothing.
+        // SAFETY: the immediate context through `&mut self`, on this thread; the state cache is
+        // reset immediately after `ClearState` so the next draw rebinds everything it needs.
         unsafe {
             self.ctx.ClearState();
             self.ctx.Flush();
@@ -1429,9 +1687,10 @@ impl Backend for D3d11 {
                 d.Trim();
             }
         }
+        self.state.reset();
     }
     fn gpu_timing(&mut self, on: bool) {
-        self.timing.set_on(on);
+        self.timing.set_on(&self.ctx, on);
     }
     fn gpu_frames(&mut self, out: &mut Vec<u32>) {
         self.timing.finished(&self.ctx, out);
@@ -1463,7 +1722,7 @@ impl Backend for D3d11 {
         let mut batches = std::mem::take(&mut self.batches);
         gpu::encode(clear, clip, off, draws, true, &mut insts, &mut batches);
         let want_depth = batches.iter().any(|b| b.depth != DepthMode::Off);
-        let dsv = if want_depth {
+        let dsv_entry = if want_depth {
             match self.depth_view(tw, th) {
                 Some(d) => Some(d),
                 None => {
@@ -1476,12 +1735,14 @@ impl Backend for D3d11 {
         } else {
             None
         };
+        let dsv_idx = dsv_entry.as_ref().map(|(i, _)| *i);
+        let dsv = dsv_entry.map(|(_, d)| d);
         let backdrop_extra: usize = batches
             .iter()
             .filter(|b| b.kind == gpu::K_BACKDROP)
             .map(|b| {
                 let (_, levels, _) = gpu::backdrop_of(&insts[b.first as usize]);
-                2 * usize::from(levels) + 1
+                2 * usize::from(levels.min(6)) + 1
             })
             .sum();
         let total_needed = insts.len().saturating_add(backdrop_extra);
@@ -1491,83 +1752,67 @@ impl Backend for D3d11 {
             self.batches = batches;
             return;
         };
-        // SAFETY: the immediate context, used only through `&mut self` on this thread;
-        // `reserve_ring(total_needed)` guaranteed `insts` (at `base`) and every backdrop's extra
-        // instances fit without wrapping or discarding mid-draw; `dsv`, when present, matches
-        // `(tw, th)` exactly; `size` is the constant buffer's 16 bytes.
-        unsafe {
-            let size = [tw as f32, th as f32, 0.0, 0.0];
-            self.ctx.UpdateSubresource(&self.cb, 0, None, size.as_ptr() as _, 0, 0);
-            let ctx = self.ctx.clone();
-            ctx.PSSetShaderResources(1, Some(&[None, None, None]));
-            let rtv = tt_rtv.clone();
-            ctx.OMSetRenderTargets(Some(&[rtv]), dsv.as_ref());
-            ctx.RSSetViewports(Some(&[viewport(tw, th)]));
-            ctx.RSSetScissorRects(Some(&[rect_of(clip)]));
-            self.bind_quads(&ctx);
-            let has_slug = batches.iter().any(|b| b.kind == gpu::K_SLUG);
-            if has_slug {
-                if let Some(slug) = &self.slug {
-                    ctx.PSSetShaderResources(5, Some(&[Some(slug.srv.clone())]));
-                }
+        let has_slug = batches.iter().any(|b| b.kind == gpu::K_SLUG);
+        self.set_cb([tw as f32, th as f32, 0.0, 0.0]);
+        self.ensure_pipeline();
+        self.bind_targets(tt_rtv.as_ref(), dsv.as_ref());
+        self.set_viewport(tw, th);
+        self.set_scissor(clip);
+        if has_slug {
+            if let Some(slug) = self.slug.as_ref().map(|s| s.srv.clone()) {
+                self.set_srv5(Some(&slug));
             }
-            let mut cur_depth: Option<DepthMode> = None;
-            let mut cur_blend: Option<bool> = None;
-            let mut cur_kind: Option<u8> = None;
-            let mut cur_tex: Option<(TexRef, TexRef)> = None;
-            for b in &batches {
-                if b.kind == gpu::K_BACKDROP {
-                    let i = insts[b.first as usize];
-                    self.backdrop(target, tw, th, clip, &i, dsv.as_ref());
-                    cur_depth = None;
-                    cur_blend = None;
-                    cur_kind = None;
-                    cur_tex = None;
-                    continue;
-                }
-                if b.kind == gpu::K_SLUG && self.slug.is_none() {
-                    continue;
-                }
-                if b.clear_depth {
-                    if let Some(d) = &dsv {
-                        ctx.ClearDepthStencilView(d, D3D11_CLEAR_DEPTH.0, 1.0, 0);
+        }
+        for b in &batches {
+            if b.kind == gpu::K_BACKDROP {
+                let i = insts[b.first as usize];
+                self.backdrop(target, tw, th, clip, &i, dsv.as_ref());
+                continue;
+            }
+            if b.kind == gpu::K_SLUG && self.slug.is_none() {
+                continue;
+            }
+            if b.clear_depth {
+                if let (Some(idx), Some(d)) = (dsv_idx, dsv.as_ref()) {
+                    let needs_clear = match &self.depths[idx].3 {
+                        None => true,
+                        Some(written) => written.as_slice().iter().any(|r| !r.intersect(&clip).is_empty()),
+                    };
+                    if needs_clear {
+                        // SAFETY: the immediate context through `&mut self` on this thread; `d`
+                        // matches `(tw, th)` and is currently bound.
+                        unsafe {
+                            self.ctx.ClearDepthStencilView(d, D3D11_CLEAR_DEPTH.0, 1.0, 0);
+                        }
+                        let mut dmg = Damage::default();
+                        dmg.add(clip);
+                        self.depths[idx].3 = Some(dmg);
+                    } else if let Some(written) = &mut self.depths[idx].3 {
+                        written.add(clip);
                     }
                 }
-                let Some(ps) = self.ps[b.kind as usize].as_ref() else { continue };
-                let (a, bb) = (self.srv(b.tex.0), self.srv(b.tex.1));
-                if !gpu::drawable(b.tex, |t| self.srv(t).is_some()) {
+            }
+            let Some(ps) = self.ps[b.kind as usize].clone() else { continue };
+            if let Target::Layer(self_id) = target {
+                if b.tex.0 == TexRef::Layer(self_id) || b.tex.1 == TexRef::Layer(self_id) {
                     continue;
                 }
-                let dm = if dsv.is_some() { b.depth } else { DepthMode::Off };
-                if cur_depth != Some(dm) {
-                    let ds = match dm {
-                        DepthMode::Off => &self.ds_off,
-                        DepthMode::Write => &self.ds_write,
-                        DepthMode::Test => &self.ds_test,
-                    };
-                    ctx.OMSetDepthStencilState(ds, 0);
-                    cur_depth = Some(dm);
-                }
-                let blend = gpu::blends(b.kind);
-                if cur_blend != Some(blend) {
-                    ctx.OMSetBlendState(blend.then_some(&self.blend_over), None, 0xffff_ffff);
-                    cur_blend = Some(blend);
-                }
-                if cur_kind != Some(b.kind) {
-                    ctx.PSSetShader(ps, None);
-                    cur_kind = Some(b.kind);
-                }
-                if cur_tex != Some(b.tex) {
-                    ctx.PSSetShaderResources(1, Some(&[Some(self.atlas.srv.clone()), a, bb]));
-                    cur_tex = Some(b.tex);
-                }
-                ctx.DrawInstanced(4, b.count, 0, base + b.first);
             }
-            ctx.PSSetShaderResources(1, Some(&[None, None, None]));
-            if has_slug && self.slug.is_some() {
-                ctx.PSSetShaderResources(5, Some(&[None]));
+            let a = self.srv(b.tex.0).cloned();
+            let bb = self.srv(b.tex.1).cloned();
+            if !gpu::drawable(b.tex, |t| if t == b.tex.0 { a.is_some() } else { bb.is_some() }) {
+                continue;
             }
-            ctx.OMSetRenderTargets(None, None);
+            let dm = if dsv.is_some() { b.depth } else { DepthMode::Off };
+            self.set_depth(dm);
+            self.set_blend(gpu::blends(b.kind));
+            self.set_ps(&ps);
+            self.set_srvs23(a.as_ref(), bb.as_ref());
+            // SAFETY: the immediate context through `&mut self` on this thread; instances
+            // `base + b.first .. base + b.first + b.count` were uploaded into the bound VB.
+            unsafe {
+                self.ctx.DrawInstanced(4, b.count, 0, base + b.first);
+            }
         }
         self.insts = insts;
         self.batches = batches;
@@ -1592,15 +1837,19 @@ impl Backend for D3d11 {
                 }
             };
             let full = [Rect::new(0, 0, self.cw, self.ch)];
-            let whole = self.first_present;
+            let prev_state = std::mem::replace(&mut self.present, PresentState::NeedFull);
+            let (whole, mut prev_damage) = match prev_state {
+                PresentState::Unshown | PresentState::NeedFull => (true, Vec::new()),
+                PresentState::Incremental(prev) => (false, prev),
+            };
             let mut both = std::mem::take(&mut self.present_damage);
-            both.rects.clear();
+            both.clear();
             if !whole {
-                for r in damage.iter().chain(self.prev_damage.iter()) {
+                for r in damage.iter().chain(prev_damage.iter()) {
                     both.add(*r);
                 }
             }
-            let rects: &[Rect] = if whole { &full } else { &both.rects };
+            let rects: &[Rect] = if whole { &full } else { both.as_slice() };
             if let Some(o) = self.hdr {
                 self.present_hdr(&bb, rects, o.sdr_white / 80.0);
             } else {
@@ -1637,14 +1886,13 @@ impl Backend for D3d11 {
             // A live move / size presents at once (vsync there held the border back a frame).
             let hr = sc.Present1(if self.immediate { 0 } else { 1 }, DXGI_PRESENT(0), &params);
             self.check(hr.ok());
-            self.prev_damage.clear();
+            prev_damage.clear();
             if whole {
-                self.prev_damage.extend_from_slice(&full);
+                prev_damage.extend_from_slice(&full);
             } else {
-                self.prev_damage.extend_from_slice(damage);
+                prev_damage.extend_from_slice(damage);
             }
-            self.first_present = false;
-            self.unshown = false;
+            self.present = PresentState::Incremental(prev_damage);
             if std::mem::take(&mut self.released) {
                 self.ctx.Flush();
             }
@@ -1655,12 +1903,12 @@ impl Backend for D3d11 {
     /// Consumes every owed signal: the ones of presents that already retired return at once,
     /// the last waits until the newest present retires (the queue has room).
     fn wait_frame(&mut self) {
-        let Some(h) = self.latency else { return };
+        let Some(h) = &self.latency else { return };
         while self.owed > 0 {
             // Bounded: a throttled compositor (resize, occlusion) must not stall input. A wait
             // that times out gives up on the rest (a signal that will not come).
             // SAFETY: the swap chain's own latency handle, alive with `self.swap`.
-            let r = unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h, 34, true) };
+            let r = unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h.0, 34, true) };
             self.owed -= 1;
             if r != windows::Win32::Foundation::WAIT_OBJECT_0 {
                 self.owed = 0;
@@ -1672,10 +1920,10 @@ impl Backend for D3d11 {
     /// missing 34 ms after the newest present (the bound `wait_frame` gives up at) is taken as
     /// lost, and the frame goes.
     fn frame_ready(&mut self) -> bool {
-        let Some(h) = self.latency else { return true };
+        let Some(h) = &self.latency else { return true };
         while self.owed > 0 {
             // SAFETY: the swap chain's own latency handle, alive with `self.swap`.
-            let r = unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h, 0, false) };
+            let r = unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h.0, 0, false) };
             if r != windows::Win32::Foundation::WAIT_OBJECT_0 {
                 if self.presented_at.elapsed() >= std::time::Duration::from_millis(34) {
                     self.owed = 0;
@@ -1697,7 +1945,7 @@ impl Backend for D3d11 {
         let atlas_bytes = self.atlas.w as u64 * self.atlas.h as u64;
         let canvas_bytes = rgba_bytes(&self.canvas);
         let layer_bytes = self.layers.values().map(rgba_bytes).sum::<u64>();
-        let image_bytes = self.images.values().map(rgba_bytes).sum::<u64>();
+        let image_bytes = self.images.values().map(|e| rgba_bytes(&e.sdr)).sum::<u64>();
         let scratch_bytes = self.blur.iter().map(rgba_bytes).sum::<u64>();
         let texture_bytes = atlas_bytes + canvas_bytes + layer_bytes + image_bytes + scratch_bytes;
         Some(BackendResources { texture_bytes, canvas_bytes, atlas_bytes, layer_bytes, image_bytes, scratch_bytes })
@@ -1773,12 +2021,17 @@ impl Backend for D3d11 {
                     self.ctx.End(&q);
                     self.ctx.Flush();
                     let mut done = 0i32;
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                     loop {
                         if let Err(e) = self.ctx.GetData(&q, Some(&mut done as *mut _ as _), 4, 0) {
                             self.check(Err(e));
                             return;
                         }
                         if done != 0 {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline || self.dev.GetDeviceRemovedReason().is_err() {
+                            self.lost = true;
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_micros(250));

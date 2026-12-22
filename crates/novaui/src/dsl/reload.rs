@@ -281,7 +281,10 @@ impl Doc {
             ids: ids.into_iter().filter(|(_, id)| !gone(id)).collect(),
             binds: binds
                 .into_iter()
-                .map(|(k, l)| (k, l.into_iter().filter(|(id, _)| !gone(id)).collect::<Vec<_>>()))
+                .map(|mut l| {
+                    l.retain(|(id, _)| !gone(id));
+                    l
+                })
                 .collect(),
             dyn_props: dyn_props.into_iter().filter(|p| !gone(&p.id)).collect(),
             keyed: keyed.into_iter().filter(|(id, _, _)| !gone(id)).collect(),
@@ -291,8 +294,13 @@ impl Doc {
         for (k, id) in fresh.ids {
             out.ids.insert(k, to(id));
         }
-        for (k, l) in fresh.binds {
-            out.binds.entry(k).or_default().extend(l.into_iter().map(|(id, p)| (to(id), p)));
+        for (slot, l) in fresh.binds.into_iter().enumerate() {
+            if !l.is_empty() {
+                if out.binds.len() <= slot {
+                    out.binds.resize_with(slot + 1, Vec::new);
+                }
+                out.binds[slot].extend(l.into_iter().map(|(id, p)| (to(id), p)));
+            }
         }
         for mut p in fresh.dyn_props {
             p.move_to(to(p.id));
@@ -390,8 +398,8 @@ impl Merge {
         let (oe, ne) = (ui.tree.el(o), ui.tree.el(nw));
         let mut layout = *ui.tree.el(l).layout();
         merge_layout(&mut layout, oe.layout(), ne.layout());
-        let mut visual = ui.tree.el(l).visual().clone();
-        merge_visual(&mut visual, oe.visual(), ne.visual());
+        let mut visual = ui.tree.el(l).visual();
+        merge_visual(&mut visual, &oe.visual(), &ne.visual());
         let content = merge_content(ui.tree.el(l).content(), oe.content(), ne.content());
         let action = (oe.action() != ne.action()).then(|| ne.action().map(|a| a.to_string()));
         let listen = [

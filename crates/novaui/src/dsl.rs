@@ -177,21 +177,25 @@ use crate::error::Error;
 
 // ---- lexer ----------------------------------------------------------------------------------
 
+/// Opaque integer slot handle for a `.nui` binding (`Doc::bind_handle`, `Doc::set_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BindId(u32);
+
 /// Precomputed indices from bindings, declaration slots, window fields and tweens to the
 /// `dyn_props` reading them; rebuilt lazily when `dyn_props` or the sheet's plan changes.
 struct PropIndex {
     plan_epoch: u64,
-    binds: HashMap<String, Vec<u32>>,
+    binds: Vec<Vec<u32>>,
     decls: Vec<Vec<u32>>,
     window: Vec<u32>,
     tween: Vec<u32>,
 }
 
 impl PropIndex {
-    fn new(plan_epoch: u64, decl_count: usize) -> Self {
+    fn new(plan_epoch: u64, decl_count: usize, bind_count: usize) -> Self {
         PropIndex {
             plan_epoch,
-            binds: HashMap::default(),
+            binds: vec![Vec::new(); bind_count],
             decls: vec![Vec::new(); decl_count],
             window: Vec::new(),
             tween: Vec::new(),
@@ -199,8 +203,12 @@ impl PropIndex {
     }
 
     fn insert_prop(&mut self, idx: u32, p: &DynProp) {
-        for b in &p.binds {
-            let v = self.binds.entry(b.clone()).or_default();
+        for &b in &p.bind_ids {
+            let slot = b.0 as usize;
+            if self.binds.len() <= slot {
+                self.binds.resize_with(slot + 1, Vec::new);
+            }
+            let v = &mut self.binds[slot];
             if v.last() != Some(&idx) {
                 v.push(idx);
             }
@@ -230,7 +238,8 @@ impl PropIndex {
 #[derive(Default)]
 struct Records {
     ids: HashMap<String, Id>,
-    binds: HashMap<String, Vec<(Id, String)>>,
+    /// Direct property bindings indexed by `BindId`.
+    binds: Vec<Vec<(Id, String)>>,
     /// Properties written as expressions, with what they read.
     dyn_props: Vec<DynProp>,
     /// Properties written `@key` in the sheet: (element, property, key).
@@ -245,7 +254,7 @@ impl Records {
     /// The records of elements `alive` says are gone are dropped; the tween sites of the gone
     /// expressions are returned.
     fn retain_alive(&mut self, alive: impl Fn(Id) -> bool) -> HashSet<u64> {
-        for l in self.binds.values_mut() {
+        for l in &mut self.binds {
             l.retain(|(id, _)| alive(*id));
         }
         self.ids.retain(|_, id| alive(*id));
@@ -254,7 +263,6 @@ impl Records {
         self.dyn_props.retain(|p| alive(p.id));
         self.unit_progs.retain(|p| alive(p.id));
         self.bind_index = None;
-        self.binds.retain(|_, ids| !ids.is_empty());
         dead
     }
 
@@ -304,8 +312,8 @@ struct DeclPlan {
     decl_dependents: Vec<Vec<u32>>,
     /// Decls that directly read any `window.*` field.
     window_decls: Vec<u32>,
-    /// For each `$binding` read by any decl, the decls that directly read it.
-    bind_decls: HashMap<String, Vec<u32>>,
+    /// For each `$binding` slot read by any decl, the decls that directly read it.
+    bind_decls: Vec<Vec<u32>>,
     /// Decls that contain any `tween(...)` call.
     tween_decls: Vec<u32>,
     /// Decls with a self/forward reference to another decl name (evaluated on any update).
@@ -313,7 +321,7 @@ struct DeclPlan {
 }
 
 impl DeclPlan {
-    fn build(sheet: &Sheet, epoch: u64) -> Self {
+    fn build(sheet: &Sheet, epoch: u64, intern: &mut dyn FnMut(&str) -> BindId) -> Self {
         let n = sheet.decls.len();
         let mut final_slots: HashMap<String, u32> = HashMap::default();
         for (i, d) in sheet.decls.iter().enumerate() {
@@ -325,7 +333,7 @@ impl DeclPlan {
         let mut decls = Vec::with_capacity(n);
         let mut decl_dependents = vec![Vec::new(); n];
         let mut window_decls = Vec::new();
-        let mut bind_decls: HashMap<String, Vec<u32>> = HashMap::default();
+        let mut bind_decls: Vec<Vec<u32>> = Vec::new();
         let mut tween_decls = Vec::new();
         let mut dynamic_decls = Vec::new();
         let mut visible_slots: HashMap<String, u32> = HashMap::default();
@@ -333,13 +341,14 @@ impl DeclPlan {
             let idx = i as u32;
             let (name, compiled, deps) = match d {
                 Decl::Let(name, ex) => {
-                    let (code, deps) = CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), ex);
+                    let (code, deps) = CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), ex, intern);
                     let is_final = final_slots.get(name) == Some(&idx);
                     (name, CompiledDecl::Let { name: name.clone(), site: site_of(name), code, is_final }, deps)
                 }
                 Decl::Latch(name, enter, keep) => {
-                    let (c_enter, mut deps) = CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), enter);
-                    let (c_keep, d_keep) = CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), keep);
+                    let (c_enter, mut deps) =
+                        CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), enter, intern);
+                    let (c_keep, d_keep) = CompiledEx::compile(sheet, &visible_slots, Some(&final_slots), keep, intern);
                     deps.merge(d_keep);
                     deps.finish();
                     let is_final = final_slots.get(name) == Some(&idx);
@@ -363,8 +372,12 @@ impl DeclPlan {
             if deps.window {
                 window_decls.push(idx);
             }
-            for b in deps.binds {
-                bind_decls.entry(b).or_default().push(idx);
+            for bid in deps.bind_ids {
+                let slot = bid.0 as usize;
+                if bind_decls.len() <= slot {
+                    bind_decls.resize_with(slot + 1, Vec::new);
+                }
+                bind_decls[slot].push(idx);
             }
             if deps.tween {
                 tween_decls.push(idx);
@@ -382,7 +395,13 @@ pub struct Doc {
     pub(crate) sheet: std::rc::Rc<Sheet>,
     /// What it keeps about the elements it built.
     rec: Records,
-    values: HashMap<String, Val>,
+    bind_ids: HashMap<String, BindId>,
+    bind_names: Vec<String>,
+    bind_vals: Vec<Option<Val>>,
+    bind_dirty: Vec<bool>,
+    dirty_bind_ids: Vec<u32>,
+    /// Reusable scratch buffer of dirty `BindId`s drained during `update`.
+    scratch_dirty_binds: Vec<u32>,
     /// Reusable list of `dyn_props` indices to evaluate in an update pass.
     hit: Vec<u32>,
     /// Final declaration values kept in sync for `Doc::num`/`flag` and per-unit programs.
@@ -401,15 +420,9 @@ pub struct Doc {
     moved_decls: Vec<u32>,
     /// Reusable register buffer for `CompiledEx::eval` (zero per-frame heap allocation).
     eval_regs: Vec<Val>,
-    /// Reusable `HashSet` scratch buffers across updates.
-    scratch_binds: HashSet<String>,
     moved_names: HashSet<String>,
-    /// Bounded pool of reusable `String` keys for zero-alloc hot `Doc::set` updates.
-    str_pool: Vec<String>,
     tweens: HashMap<(u64, u32), Tween>,
     tweening: bool,
-    /// Bindings set since the last `update` (only the expressions reading them re-evaluate).
-    changed_binds: HashSet<String>,
     last_key: Option<(u32, u32, bool, bool)>,
     snap_version: u64,
     now: f64,
@@ -605,7 +618,7 @@ struct DynProp {
     last: Option<Val>,
     /// Declaration slots in `plan` this expression directly reads.
     decl_slots: Vec<u32>,
-    binds: Vec<String>,
+    bind_ids: Vec<BindId>,
     tween: bool,
     /// It reads `window.*` itself (a let it reads that does is in `decl_slots`).
     window: bool,
@@ -689,13 +702,18 @@ pub fn icon_by_name(s: &str) -> Option<Icon> {
 impl Doc {
     /// Entry counts of the growable tables (leak checks): ids, bindings, dynamic props, tweens.
     pub fn sizes(&self) -> [usize; 4] {
-        [self.rec.ids.len(), self.rec.binds.values().map(Vec::len).sum(), self.rec.dyn_props.len(), self.tweens.len()]
+        [self.rec.ids.len(), self.rec.binds.iter().map(Vec::len).sum(), self.rec.dyn_props.len(), self.tweens.len()]
     }
     pub fn new(sheet: Sheet) -> Self {
         Doc {
             sheet: std::rc::Rc::new(sheet),
             rec: Records::default(),
-            values: HashMap::default(),
+            bind_ids: HashMap::default(),
+            bind_names: Vec::new(),
+            bind_vals: Vec::new(),
+            bind_dirty: Vec::new(),
+            dirty_bind_ids: Vec::new(),
+            scratch_dirty_binds: Vec::new(),
             hit: Vec::new(),
             lets: HashMap::default(),
             plan: DeclPlan::default(),
@@ -705,12 +723,9 @@ impl Doc {
             decl_dirty: Vec::new(),
             moved_decls: Vec::new(),
             eval_regs: Vec::new(),
-            scratch_binds: HashSet::default(),
             moved_names: HashSet::default(),
-            str_pool: Vec::new(),
             tweens: HashMap::default(),
             tweening: false,
-            changed_binds: Default::default(),
             last_key: None,
             snap_version: 0,
             now: 0.0,
@@ -725,13 +740,52 @@ impl Doc {
         }
     }
 
+    fn alloc_bind_slot(
+        bind_ids: &mut HashMap<String, BindId>,
+        bind_names: &mut Vec<String>,
+        bind_vals: &mut Vec<Option<Val>>,
+        bind_dirty: &mut Vec<bool>,
+        name: &str,
+    ) -> BindId {
+        if let Some(&id) = bind_ids.get(name) {
+            return id;
+        }
+        let idx = bind_names.len();
+        let id = BindId(idx as u32);
+        bind_ids.insert(name.to_string(), id);
+        bind_names.push(name.to_string());
+        bind_vals.push(None);
+        bind_dirty.push(false);
+        id
+    }
+
+    /// Returns the integer slot handle for binding `name`, creating the slot on first lookup.
+    /// Subsequent updates through [`Self::set_id`] avoid hashing and string allocation.
+    pub fn bind_handle(&mut self, name: &str) -> BindId {
+        Self::alloc_bind_slot(&mut self.bind_ids, &mut self.bind_names, &mut self.bind_vals, &mut self.bind_dirty, name)
+    }
+
+    pub(super) fn value_of(&self, name: &str) -> Option<&Val> {
+        let id = *self.bind_ids.get(name)?;
+        self.bind_vals.get(id.0 as usize)?.as_ref()
+    }
+
     /// Rebuilds the declaration plan whenever `self.sheet` was replaced (first use or reload).
     fn ensure_plan(&mut self) {
         if self.plan.epoch != 0 && std::ptr::eq(self.plan_sheet.as_ptr(), std::rc::Rc::as_ptr(&self.sheet)) {
             return;
         }
         let next_epoch = self.plan.epoch.wrapping_add(1).max(1);
-        self.plan = DeclPlan::build(&self.sheet, next_epoch);
+        let mut intern = |name: &str| {
+            Self::alloc_bind_slot(
+                &mut self.bind_ids,
+                &mut self.bind_names,
+                &mut self.bind_vals,
+                &mut self.bind_dirty,
+                name,
+            )
+        };
+        self.plan = DeclPlan::build(&self.sheet, next_epoch, &mut intern);
         self.plan_sheet = std::rc::Rc::downgrade(&self.sheet);
         let n = self.plan.decls.len();
         self.decl_vals.clear();
@@ -765,8 +819,8 @@ impl Doc {
         for (id, prop, key) in &self.rec.keyed {
             apply(ui, &self.sheet, *id, prop, &Val::Key(key.clone()));
         }
-        for (name, list) in &self.rec.binds {
-            if let Some(v @ Val::Key(_)) = self.values.get(name) {
+        for (slot, list) in self.rec.binds.iter().enumerate() {
+            if let Some(Some(v @ Val::Key(_))) = self.bind_vals.get(slot) {
                 for (id, prop) in list {
                     if ui.tree.alive(*id) {
                         apply(ui, &self.sheet, *id, prop, v);
@@ -795,7 +849,7 @@ impl Doc {
             sheet: &self.sheet,
             decl_vals: &self.decl_vals,
             lets: &self.lets,
-            values: &self.values,
+            bind_vals: &self.bind_vals,
             tweens: &mut self.tweens,
             win: self.win,
             now: self.now,
@@ -864,7 +918,7 @@ impl Doc {
 
     /// Evaluates dirty declarations in topological order with value-change cutoff.
     /// Records the slots whose value actually changed in `self.moved_decls`.
-    fn propagate_decls(&mut self, all: bool, window: bool, tweening: bool, changed_binds: &HashSet<String>) {
+    fn propagate_decls(&mut self, all: bool, window: bool, tweening: bool, changed_binds: &[u32]) {
         self.moved_decls.clear();
         let n = self.plan.decls.len();
         if n == 0 {
@@ -889,8 +943,8 @@ impl Doc {
                     first_dirty = first_dirty.min(idx);
                 }
             }
-            for b in changed_binds {
-                if let Some(list) = self.plan.bind_decls.get(b) {
+            for &b in changed_binds {
+                if let Some(list) = self.plan.bind_decls.get(b as usize) {
                     for &i in list {
                         let idx = i as usize;
                         self.decl_dirty[idx] = true;
@@ -927,13 +981,22 @@ impl Doc {
 
     fn recompile_stale_props(&mut self) {
         let epoch = self.plan.epoch;
+        let mut intern = |name: &str| {
+            Self::alloc_bind_slot(
+                &mut self.bind_ids,
+                &mut self.bind_names,
+                &mut self.bind_vals,
+                &mut self.bind_dirty,
+                name,
+            )
+        };
         for p in &mut self.rec.dyn_props {
             if p.compiled_epoch != epoch {
-                let (compiled, deps) = CompiledVal::compile(&self.sheet, &self.plan.final_slots, &p.expr);
+                let (compiled, deps) = CompiledVal::compile(&self.sheet, &self.plan.final_slots, &p.expr, &mut intern);
                 p.compiled = compiled;
                 p.compiled_epoch = epoch;
                 p.decl_slots = deps.decl_slots;
-                p.binds = deps.binds;
+                p.bind_ids = deps.bind_ids;
                 p.tween = deps.tween;
                 p.window = deps.window;
             }
@@ -946,7 +1009,7 @@ impl Doc {
             return;
         }
         self.recompile_stale_props();
-        let mut ix = PropIndex::new(epoch, self.plan.decls.len());
+        let mut ix = PropIndex::new(epoch, self.plan.decls.len(), self.bind_names.len());
         for (i, p) in self.rec.dyn_props.iter().enumerate() {
             ix.insert_prop(i as u32, p);
         }
@@ -998,15 +1061,21 @@ impl Doc {
         // The first update, and the first after a new layout epoch (tweens dropped), evaluates
         // every expression; a window change only those reading the window.
         let all = self.last_key.is_none();
-        if !window && self.changed_binds.is_empty() && !self.tweening {
+        if !window && self.dirty_bind_ids.is_empty() && !self.tweening {
             self.update_units(ui);
             return false;
         }
         self.ensure_plan();
         let tweening = std::mem::replace(&mut self.tweening, false);
         self.last_key = Some(key);
-        let mut changed_binds = std::mem::take(&mut self.scratch_binds);
-        std::mem::swap(&mut self.changed_binds, &mut changed_binds);
+        let mut changed_binds = std::mem::take(&mut self.scratch_dirty_binds);
+        changed_binds.clear();
+        std::mem::swap(&mut self.dirty_bind_ids, &mut changed_binds);
+        for &b in &changed_binds {
+            if let Some(d) = self.bind_dirty.get_mut(b as usize) {
+                *d = false;
+            }
+        }
         self.propagate_decls(all, window, tweening, &changed_binds);
         if all {
             self.recompile_stale_props();
@@ -1018,7 +1087,7 @@ impl Doc {
                     sheet: &self.sheet,
                     decl_vals: &self.decl_vals,
                     lets: &self.lets,
-                    values: &self.values,
+                    bind_vals: &self.bind_vals,
                     tweens: &mut self.tweens,
                     win: self.win,
                     now: self.now,
@@ -1039,8 +1108,8 @@ impl Doc {
                 if tweening {
                     self.hit.extend_from_slice(&ix.tween);
                 }
-                for b in &changed_binds {
-                    if let Some(list) = ix.binds.get(b) {
+                for &b in &changed_binds {
+                    if let Some(list) = ix.binds.get(b as usize) {
                         self.hit.extend_from_slice(list);
                     }
                 }
@@ -1063,7 +1132,7 @@ impl Doc {
                     sheet: &self.sheet,
                     decl_vals: &self.decl_vals,
                     lets: &self.lets,
-                    values: &self.values,
+                    bind_vals: &self.bind_vals,
                     tweens: &mut self.tweens,
                     win: self.win,
                     now: self.now,
@@ -1089,13 +1158,8 @@ impl Doc {
             self.moved_names = moved_names;
         }
         self.update_units(ui);
-        for mut s in changed_binds.drain() {
-            if s.capacity() <= 128 && self.str_pool.len() < 64 {
-                s.clear();
-                self.str_pool.push(s);
-            }
-        }
-        self.scratch_binds = changed_binds;
+        changed_binds.clear();
+        self.scratch_dirty_binds = changed_binds;
         self.tweening
     }
 
@@ -1268,6 +1332,10 @@ impl Doc {
                 line: n.line,
             }
         }
+        // Preserve `plan_sheet` across `Rc::make_mut`: adopt only adds styles/components, never
+        // decls or tokens, so cloning `Sheet` must not trigger a spurious `DeclPlan` rebuild.
+        let same_plan =
+            self.plan.epoch != 0 && std::ptr::eq(self.plan_sheet.as_ptr(), std::rc::Rc::as_ptr(&self.sheet));
         let sheet = std::rc::Rc::make_mut(&mut self.sheet);
         for (n, st) in &styles {
             let st = st.iter().map(|(k, v)| fix_prop(k, v, &key, action_prefix)).collect();
@@ -1279,6 +1347,9 @@ impl Doc {
             // so an argument still reaches it.
             let params = c.params.iter().map(|p| rename(p)).collect();
             sheet.components.insert(rename(n), Component { params, body });
+        }
+        if same_plan {
+            self.plan_sheet = std::rc::Rc::downgrade(&self.sheet);
         }
         Adopted { key }
     }
@@ -1320,8 +1391,12 @@ impl Doc {
     /// Forgets the values of every binding under `scope/` (instances removed for good).
     pub fn forget_scope(&mut self, scope: &str) {
         let pre = format!("{scope}/");
-        self.values.retain(|k, _| !k.starts_with(&pre));
-        self.changed_binds.retain(|k| !k.starts_with(&pre));
+        for (i, name) in self.bind_names.iter().enumerate() {
+            if name.starts_with(&pre) {
+                self.bind_vals[i] = None;
+                self.bind_dirty[i] = false;
+            }
+        }
     }
 
     /// Forgets an adopted fragment's names (its instances are the caller's to remove).
@@ -1332,10 +1407,20 @@ impl Doc {
     /// Forgets the styles, components and binding values taken in under `key` (`adopt`).
     fn forget_key(&mut self, key: &str) {
         let pre = under(key, "");
+        let same_plan =
+            self.plan.epoch != 0 && std::ptr::eq(self.plan_sheet.as_ptr(), std::rc::Rc::as_ptr(&self.sheet));
         let sheet = std::rc::Rc::make_mut(&mut self.sheet);
         sheet.styles.retain(|k, _| !k.starts_with(&pre));
         sheet.components.retain(|k, _| !k.starts_with(&pre));
-        self.values.retain(|k, _| !k.starts_with(&pre));
+        if same_plan {
+            self.plan_sheet = std::rc::Rc::downgrade(&self.sheet);
+        }
+        for (i, name) in self.bind_names.iter().enumerate() {
+            if name.starts_with(&pre) {
+                self.bind_vals[i] = None;
+                self.bind_dirty[i] = false;
+            }
+        }
     }
 
     /// Removes a mount's elements and forgets its names.
@@ -1365,32 +1450,34 @@ impl Doc {
         self.rec.ids.iter().map(|(k, v)| (k.as_str(), v))
     }
 
+    /// Sets binding slot `id` directly by index (zero hashing, zero string allocation) and
+    /// updates every element directly bound to it.
+    #[cfg_attr(any(debug_assertions, test), track_caller)]
+    pub fn set_id(&mut self, ui: &mut Ui, id: BindId, v: impl Into<Val>) {
+        let slot = id.0 as usize;
+        let Some(val_slot) = self.bind_vals.get_mut(slot) else { return };
+        let v = v.into();
+        if val_slot.as_ref() == Some(&v) {
+            return;
+        }
+        *val_slot = Some(v.clone());
+        if !self.bind_dirty[slot] {
+            self.bind_dirty[slot] = true;
+            self.dirty_bind_ids.push(id.0);
+        }
+        if let Some(list) = self.rec.binds.get_mut(slot) {
+            list.retain(|(el_id, _)| ui.tree.alive(*el_id));
+            for (el_id, prop) in list.iter() {
+                apply(ui, &self.sheet, *el_id, prop, &v);
+            }
+        }
+    }
+
     /// Sets binding `name` and updates every element that reads it.
     #[cfg_attr(any(debug_assertions, test), track_caller)]
     pub fn set(&mut self, ui: &mut Ui, name: &str, v: impl Into<Val>) {
-        let v = v.into();
-        if self.values.get(name) == Some(&v) {
-            return;
-        }
-        // A binding set again keeps its key: no allocation for a value that changes per frame.
-        match self.values.get_mut(name) {
-            Some(slot) => *slot = v.clone(),
-            None => {
-                self.values.insert(name.to_string(), v.clone());
-            }
-        }
-        if !self.changed_binds.contains(name) {
-            let mut key = self.str_pool.pop().unwrap_or_default();
-            key.clear();
-            key.push_str(name);
-            self.changed_binds.insert(key);
-        }
-        if let Some(list) = self.rec.binds.get_mut(name) {
-            list.retain(|(id, _)| ui.tree.alive(*id));
-            for (id, prop) in list.iter() {
-                apply(ui, &self.sheet, *id, prop, &v);
-            }
-        }
+        let id = self.bind_handle(name);
+        self.set_id(ui, id, v);
     }
 
     /// Empties `id` (its children removed) and forgets their names at once: what a container
@@ -1455,10 +1542,19 @@ impl Doc {
                 self.rec.ids.insert(fid, first);
             }
             // …other props style the component's root, and children are appended to it.
+            let mut batch = PropBatch::new(*ui.tree.el(first).layout(), ui.tree.el(first).visual());
             for (k, v) in &n.props {
                 if !comp.params.contains(k) {
-                    self.prop(ui, sheet, first, k, &subst(v, env), n.line)?;
+                    self.prop_batched(ui, sheet, first, (k, &subst(v, env)), n.line, &mut batch)?;
                 }
+            }
+            if batch.layout_dirty {
+                let l = batch.layout;
+                ui.tree.set_layout(first, |dst| *dst = l);
+            }
+            if batch.visual_dirty {
+                let v = batch.visual;
+                ui.tree.set_visual(first, |dst| *dst = v);
             }
             for c in &n.children {
                 self.inst(ui, first, c, ctx)?;
@@ -1467,6 +1563,7 @@ impl Doc {
         }
         let (layout, visual, content) =
             kind_defaults(&n.kind).ok_or(Error::parse(n.line, format!("unknown element {}", n.kind)))?;
+        let mut batch = PropBatch::new(layout, visual.clone());
         let id = match at {
             Some(a) => ui.tree.insert(parent, a, layout, visual, content),
             None => ui.tree.add(parent, layout, visual, content),
@@ -1485,17 +1582,25 @@ impl Doc {
         if mounted {
         } else if let Some(st) = sheet.styles.get(&n.kind) {
             for (k, v) in st {
-                self.prop(ui, sheet, id, k, &subst(v, env), n.line)?;
+                self.prop_batched(ui, sheet, id, (k, &subst(v, env)), n.line, &mut batch)?;
             }
         }
         for c in &n.classes {
             let st = sheet.styles.get(c).ok_or(Error::parse(n.line, format!("no style .{c}")))?;
             for (k, v) in st {
-                self.prop(ui, sheet, id, k, &subst(v, env), n.line)?;
+                self.prop_batched(ui, sheet, id, (k, &subst(v, env)), n.line, &mut batch)?;
             }
         }
         for (k, v) in &n.props {
-            self.prop(ui, sheet, id, k, &subst(v, env), n.line)?;
+            self.prop_batched(ui, sheet, id, (k, &subst(v, env)), n.line, &mut batch)?;
+        }
+        if batch.layout_dirty {
+            let l = batch.layout;
+            ui.tree.set_layout(id, |dst| *dst = l);
+        }
+        if batch.visual_dirty {
+            let v = batch.visual;
+            ui.tree.set_visual(id, |dst| *dst = v);
         }
         if n.kind == "Edit" {
             let hint = n.props.iter().find(|(k, _)| k == "hint").and_then(|(_, v)| hint_text(ui, &subst(v, env)));
@@ -1529,15 +1634,28 @@ impl Doc {
     }
 
     #[cfg_attr(any(debug_assertions, test), track_caller)]
-    fn prop(&mut self, ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val, line: usize) -> Result<(), Error> {
+    fn prop_batched(
+        &mut self,
+        ui: &mut Ui,
+        sheet: &Sheet,
+        id: Id,
+        (k, v): (&str, &Val),
+        line: usize,
+        batch: &mut PropBatch,
+    ) -> Result<(), Error> {
         if units::PROPS.contains(&k) {
             self.unit_prop(id, k, v);
             return Ok(());
         }
         if let Val::Bind(name) = v {
-            self.rec.binds.entry(name.clone()).or_default().push((id, k.to_string()));
-            if let Some(cur) = self.values.get(name).cloned() {
-                apply(ui, sheet, id, k, &cur);
+            let bid = self.bind_handle(name);
+            let slot = bid.0 as usize;
+            if self.rec.binds.len() <= slot {
+                self.rec.binds.resize_with(slot + 1, Vec::new);
+            }
+            self.rec.binds[slot].push((id, k.to_string()));
+            if let Some(cur) = self.bind_vals[slot].clone() {
+                apply_batched(ui, sheet, id, k, &cur, Some(batch));
             }
             return Ok(());
         }
@@ -1549,7 +1667,7 @@ impl Doc {
             return Ok(());
         }
         if let Val::Key(key) = v {
-            if !apply(ui, sheet, id, k, v) {
+            if !apply_batched(ui, sheet, id, k, v, Some(batch)) {
                 return Err(Error::parse(line, format!("bad property {k}: @{key}")));
             }
             self.rec.keyed.push((id, k.to_string(), key.clone()));
@@ -1564,12 +1682,21 @@ impl Doc {
         if has_expr(v) {
             self.ensure_plan();
             let site = property_site(id, k);
-            let (compiled, deps) = CompiledVal::compile(&self.sheet, &self.plan.final_slots, v);
+            let mut intern = |name: &str| {
+                Self::alloc_bind_slot(
+                    &mut self.bind_ids,
+                    &mut self.bind_names,
+                    &mut self.bind_vals,
+                    &mut self.bind_dirty,
+                    name,
+                )
+            };
+            let (compiled, deps) = CompiledVal::compile(&self.sheet, &self.plan.final_slots, v, &mut intern);
             let mut ctx = EvalCtx {
                 sheet: &self.sheet,
                 decl_vals: &self.decl_vals,
                 lets: &self.lets,
-                values: &self.values,
+                bind_vals: &self.bind_vals,
                 tweens: &mut self.tweens,
                 win: self.win,
                 now: self.now,
@@ -1586,17 +1713,17 @@ impl Doc {
                 compiled_epoch: self.plan.epoch,
                 last: Some(now.clone()),
                 decl_slots: deps.decl_slots,
-                binds: deps.binds,
+                bind_ids: deps.bind_ids,
                 tween: deps.tween,
                 window: deps.window,
                 site,
             });
-            if !apply(ui, sheet, id, k, &now) {
+            if !apply_batched(ui, sheet, id, k, &now, Some(batch)) {
                 return Err(Error::parse(line, format!("bad property {k}: {now:?}")));
             }
             return Ok(());
         }
-        if !apply(ui, sheet, id, k, v) {
+        if !apply_batched(ui, sheet, id, k, v, Some(batch)) {
             return Err(Error::parse(line, format!("bad property {k}: {v:?}")));
         }
         Ok(())
@@ -1715,5 +1842,69 @@ Column #root {
         doc.set_in(&mut ui, &m, "n", 20.0);
         doc.update(&mut ui);
         assert_eq!(ui.tree.el(mb).layout().width, Len::Px(30.0));
+    }
+
+    #[test]
+    fn bind_handle_set_id_updates_direct_and_expr_bindings() {
+        let src = r#"
+let doubled = $n * 2;
+Column #root {
+    Box #a { width: doubled; height: 10; }
+    Text #t { text: $label; }
+}
+"#;
+        let mut ui = Ui::new(400, 300, 1.0);
+        let mut doc = Doc::new(parse(src).unwrap());
+        let root = ui.tree.root();
+        doc.build(&mut ui, root).unwrap();
+        let n_id = doc.bind_handle("n");
+        let label_id = doc.bind_handle("label");
+        assert_eq!(n_id, doc.bind_handle("n"));
+        assert_ne!(n_id, label_id);
+        doc.set_id(&mut ui, n_id, 15.0);
+        doc.set_id(&mut ui, label_id, "hello");
+        doc.update(&mut ui);
+        assert_eq!(ui.tree.el(doc.id("a")).layout().width, Len::Px(30.0));
+        assert_eq!(ui.tree.text_of(doc.id("t")), Some("hello"));
+        doc.set_id(&mut ui, n_id, 25.0);
+        doc.set_id(&mut ui, label_id, "world");
+        doc.update(&mut ui);
+        assert_eq!(ui.tree.el(doc.id("a")).layout().width, Len::Px(50.0));
+        assert_eq!(ui.tree.text_of(doc.id("t")), Some("world"));
+    }
+
+    #[test]
+    fn adopt_with_shared_sheet_keeps_decl_plan_epoch() {
+        let host = r#"
+let w = $x + 10;
+Column #root {
+    Box #box { width: w; height: 20; }
+}
+"#;
+        let frag = parse_fragment(
+            "component Chip() { Box #c { width: 12; height: 12; } }",
+            &Profile { kinds: &["Box"], props: &["width", "height"], max_bytes: 1024, max_nodes: 16 },
+            None,
+        )
+        .unwrap();
+        let mut ui = Ui::new(400, 300, 1.0);
+        let mut doc = Doc::new(parse(host).unwrap());
+        let root = ui.tree.root();
+        doc.build(&mut ui, root).unwrap();
+        doc.set(&mut ui, "x", 5.0);
+        doc.update(&mut ui);
+        let epoch_before = doc.plan.epoch;
+        assert!(epoch_before > 0);
+        // Hold an extra Rc clone so `Rc::make_mut` inside `adopt` reallocates `Sheet`.
+        let held = std::rc::Rc::clone(&doc.sheet);
+        let a = doc.adopt(&frag, &[], "p:");
+        assert!(!std::rc::Rc::ptr_eq(&held, &doc.sheet));
+        doc.update(&mut ui);
+        assert_eq!(doc.plan.epoch, epoch_before, "adopt must not trigger a DeclPlan rebuild");
+        let held2 = std::rc::Rc::clone(&doc.sheet);
+        doc.drop_adopted(&a);
+        assert!(!std::rc::Rc::ptr_eq(&held2, &doc.sheet));
+        doc.update(&mut ui);
+        assert_eq!(doc.plan.epoch, epoch_before, "drop_adopted must not trigger a DeclPlan rebuild");
     }
 }

@@ -70,20 +70,28 @@ struct Run {
 #[derive(Clone, Copy)]
 enum Press {
     /// The thumb, held at this part of its length.
-    Thumb(f32),
-    /// The track at `y`, since `at`; `held` once past `HOLD_DELAY`.
-    Track { y: f32, at: f64, way: f32, held: bool, run: Option<Run> },
+    Thumb { grab: f32, moved: bool },
+    /// The track at `y`, since `at`, before `HOLD_DELAY`.
+    TrackWait { y: f32, at: f64, way: f32 },
+    /// The track at `y`, held past `HOLD_DELAY`, running toward it.
+    TrackHold { y: f32, run: Option<Run> },
 }
+
+#[derive(Clone, Copy, Default)]
+enum Expand {
+    #[default]
+    Thin,
+    Entering(f64),
+    Wide,
+    Leaving(f64),
+}
+
 #[derive(Default)]
 pub struct Scrollbar {
     range: Range,
     minimum: f32,
     press: Option<Press>,
-    moved: bool,
-    touch_press: bool,
-    expanded: bool,
-    hover_since: Option<f64>,
-    leave_since: Option<f64>,
+    expand: Expand,
     /// How far it is expanded, 0 to 1.
     pose: crate::anim::Tween,
 }
@@ -92,29 +100,26 @@ impl Scrollbar {
         self.range.offset
     }
     pub fn grabbed(&self) -> bool {
-        matches!(self.press, Some(Press::Thumb(_)))
+        matches!(self.press, Some(Press::Thumb { .. }))
     }
     /// A press on the track has been held past `HOLD_DELAY`: the offset runs toward it.
     pub fn holding(&self) -> bool {
-        matches!(self.press, Some(Press::Track { held: true, .. }))
+        matches!(self.press, Some(Press::TrackHold { .. }))
     }
     pub fn cancel(&mut self) {
         self.press = None;
-        self.moved = false;
-        self.touch_press = false;
     }
     /// A press at `y` (dips from the rail's top) at `now`: on the thumb, or on the track.
     pub fn press(&mut self, y: f32, now: f64) {
         let (top, length) = self.range.thumb(self.minimum);
         self.press = if y >= top && y <= top + length && length > 0.0 {
-            Some(Press::Thumb((y - top) / length))
+            Some(Press::Thumb { grab: (y - top) / length, moved: false })
         } else {
-            Some(Press::Track { y, at: now, way: if y < top { -1.0 } else { 1.0 }, held: false, run: None })
+            Some(Press::TrackWait { y, at: now, way: if y < top { -1.0 } else { 1.0 } })
         };
-        self.moved = false;
     }
     fn dragged_to(&self, y: f32) -> Option<f32> {
-        let Press::Thumb(grab) = self.press? else { return None };
+        let Press::Thumb { grab, .. } = self.press? else { return None };
         let (_, length) = self.range.thumb(self.minimum);
         let travel = self.range.viewport - length;
         (travel > 0.0).then(|| self.range.clamp((y - grab * length) / travel * self.range.reach()))
@@ -130,15 +135,15 @@ impl Scrollbar {
     }
     pub fn drag(&mut self, y: f32) -> Option<f32> {
         match &mut self.press {
-            Some(Press::Thumb(_)) => {
-                self.moved = true;
+            Some(Press::Thumb { moved, .. }) => {
+                *moved = true;
                 let offset = self.dragged_to(y);
                 if let Some(offset) = offset {
                     self.range.offset = offset;
                 }
                 offset
             }
-            Some(Press::Track { y: py, .. }) => {
+            Some(Press::TrackWait { y: py, .. } | Press::TrackHold { y: py, .. }) => {
                 *py = y;
                 None
             }
@@ -149,18 +154,21 @@ impl Scrollbar {
     /// would sit under the pointer, faster the longer it runs, and stops there. Where it is at
     /// `now`, when that moved it.
     pub fn hold_step(&mut self, now: f64) -> Option<f32> {
-        let Some(Press::Track { y, at, held, .. }) = &mut self.press else { return None };
-        if now < *at + HOLD_DELAY {
-            return None;
-        }
-        let y = *y;
-        let began = if *held { now } else { *at + HOLD_DELAY };
-        *held = true;
+        let (y, began, run) = match self.press {
+            Some(Press::TrackWait { y, at, .. }) => {
+                if now < at + HOLD_DELAY {
+                    return None;
+                }
+                self.press = Some(Press::TrackHold { y, run: None });
+                (y, at + HOLD_DELAY, None)
+            }
+            Some(Press::TrackHold { y, run }) => (y, now, run),
+            _ => return None,
+        };
         let target = self.track_target(y);
-        let Some(Press::Track { run, .. }) = &mut self.press else { return None };
         let left = target - self.range.offset;
         if left.abs() <= 0.5 {
-            *run = None;
+            self.press = Some(Press::TrackHold { y, run: None });
             return (left != 0.0).then(|| {
                 self.range.offset = target;
                 target
@@ -168,7 +176,7 @@ impl Scrollbar {
         }
         // A run goes one way: a pointer moved to the thumb's other side, or on after the thumb
         // reached it, begins another, from rest.
-        let r = match *run {
+        let r = match run {
             Some(r) if r.way == left.signum() => r,
             _ => Run { at: began, last: began, way: left.signum() },
         };
@@ -177,7 +185,7 @@ impl Scrollbar {
         let first = HOLD_SPEED * f64::from(self.range.viewport.max(48.0));
         let gathered = |t: f64| (HOLD_GATHER * (t - r.at).max(0.0)).exp();
         let gone = first / HOLD_GATHER * (gathered(now) - gathered(r.last));
-        *run = Some(Run { last: now, ..r });
+        self.press = Some(Press::TrackHold { y, run: Some(Run { last: now, ..r }) });
         let next = self.range.offset + r.way * gone.min(f64::from(left.abs())) as f32;
         if next == self.range.offset {
             return None;
@@ -187,10 +195,8 @@ impl Scrollbar {
     }
     pub fn release(&mut self, y: f32) -> Option<f32> {
         let result = match self.press {
-            Some(Press::Thumb(_)) => self.dragged_to(y),
-            Some(Press::Track { way, held: false, .. }) => {
-                Some(self.range.clamp(self.range.offset + way * self.range.viewport))
-            }
+            Some(Press::Thumb { .. }) => self.dragged_to(y),
+            Some(Press::TrackWait { way, .. }) => Some(self.range.clamp(self.range.offset + way * self.range.viewport)),
             _ => None,
         };
         if let Some(offset) = result {
@@ -202,38 +208,61 @@ impl Scrollbar {
     /// When a press on the track next moves the offset: once it has been held long enough,
     /// then every frame until the thumb is under the pointer.
     fn hold_wake(&self, now: f64) -> Option<f64> {
-        let Some(Press::Track { y, at, .. }) = self.press else { return None };
-        if now < at + HOLD_DELAY {
-            Some(at + HOLD_DELAY)
-        } else {
-            ((self.track_target(y) - self.range.offset).abs() > 0.5).then_some(now)
+        match self.press {
+            Some(Press::TrackWait { at, .. }) => Some(at + HOLD_DELAY),
+            Some(Press::TrackHold { y, .. }) => ((self.track_target(y) - self.range.offset).abs() > 0.5).then_some(now),
+            _ => None,
         }
     }
-    fn pose(&mut self, now: f64, hovered: bool, skin: Skin) -> (f32, Option<f64>) {
-        let before = self.expanded;
+    fn pose(&mut self, now: f64, hovered: bool, touch_press: bool, skin: Skin) -> (f32, Option<f64>) {
         let mut wake = None;
-        if (self.grabbed() && self.moved) || self.holding() || self.touch_press {
-            self.expanded = true;
-            self.hover_since = None;
-            self.leave_since = None;
+        let thumb_moved = matches!(self.press, Some(Press::Thumb { moved: true, .. }));
+        if thumb_moved || self.holding() || touch_press {
+            self.expand = Expand::Wide;
         } else if hovered {
-            self.leave_since = None;
-            if !before {
-                match dwell(&mut self.hover_since, skin.enter_delay, now) {
-                    None => self.expanded = true,
-                    deadline => wake = deadline,
+            self.expand = match self.expand {
+                Expand::Thin | Expand::Leaving(_) => {
+                    let deadline = now + skin.enter_delay;
+                    if now >= deadline {
+                        Expand::Wide
+                    } else {
+                        wake = Some(deadline);
+                        Expand::Entering(deadline)
+                    }
                 }
-            }
+                Expand::Entering(deadline) => {
+                    if now >= deadline {
+                        Expand::Wide
+                    } else {
+                        wake = Some(deadline);
+                        Expand::Entering(deadline)
+                    }
+                }
+                Expand::Wide => Expand::Wide,
+            };
         } else {
-            self.hover_since = None;
-            if before {
-                match dwell(&mut self.leave_since, skin.leave_delay, now) {
-                    None => self.expanded = false,
-                    deadline => wake = deadline,
+            self.expand = match self.expand {
+                Expand::Wide | Expand::Entering(_) => {
+                    let deadline = now + skin.leave_delay;
+                    if now >= deadline {
+                        Expand::Thin
+                    } else {
+                        wake = Some(deadline);
+                        Expand::Leaving(deadline)
+                    }
                 }
-            }
+                Expand::Leaving(deadline) => {
+                    if now >= deadline {
+                        Expand::Thin
+                    } else {
+                        wake = Some(deadline);
+                        Expand::Leaving(deadline)
+                    }
+                }
+                Expand::Thin => Expand::Thin,
+            };
         }
-        let target = if self.expanded { 1.0 } else { 0.0 };
+        let target = if matches!(self.expand, Expand::Wide | Expand::Leaving(_)) { 1.0 } else { 0.0 };
         self.pose.retarget(target, now, skin.duration, skin.ease);
         if !self.pose.done(now) {
             wake = Some(now);
@@ -266,8 +295,8 @@ impl Scrollbar {
             return None;
         }
         let hovered = ui.tree.el(parts.root).hovered();
-        self.touch_press = ui.is_touch() && self.press.is_some();
-        let (pose, wake) = self.pose(ui.now, hovered, skin);
+        let touch_press = ui.is_touch() && self.press.is_some();
+        let (pose, wake) = self.pose(ui.now, hovered, touch_press, skin);
         ui.tree.set_opacity(parts.root, opacity);
         let gutter = skin.thin + (skin.width - skin.thin) * pose;
         let width = skin.thin + (skin.thumb_width - skin.thin) * pose;
@@ -417,7 +446,10 @@ impl Scroller {
                     self.moves(ui, host);
                 }
             },
-            Event::Press { id, y, .. } => self.rail.press(along(ui, id, y), now),
+            Event::Press { id, y, .. } => {
+                self.glide.stop(now);
+                self.rail.press(along(ui, id, y), now);
+            }
             // The thumb carries the content with it.
             Event::Drag { id, y, .. } => {
                 if let Some(offset) = self.rail.drag(along(ui, id, y)) {
@@ -461,18 +493,6 @@ impl Scroller {
     }
 }
 
-/// A dwell of `delay` from when it began (`since`, begun now if not yet): `None` once it has
-/// passed (and `since` is cleared), else when it will have.
-fn dwell(since: &mut Option<f64>, delay: f64, now: f64) -> Option<f64> {
-    let deadline = *since.get_or_insert(now) + delay;
-    if now >= deadline {
-        *since = None;
-        None
-    } else {
-        Some(deadline)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,13 +530,13 @@ mod tests {
         bar.cancel();
         assert_eq!(bar.release(100.0), None);
         assert_eq!(Range { viewport: 10.0, content: 1000.0, offset: 20.0 }.thumb(24.0), (0.0, 10.0));
-        assert_eq!(bar.pose(1.0, true, skin()).0, 0.0);
-        assert_eq!(bar.pose(1.39, true, skin()).0, 0.0);
-        bar.pose(1.4, true, skin());
-        assert!((bar.pose(1.6, true, skin()).0 - 1.0).abs() < 0.001);
-        bar.pose(2.0, false, skin());
-        assert_eq!(bar.pose(3.99, false, skin()).0, 1.0);
-        bar.pose(4.0, false, skin());
-        assert!(bar.pose(4.2, false, skin()).0.abs() < 0.001);
+        assert_eq!(bar.pose(1.0, true, false, skin()).0, 0.0);
+        assert_eq!(bar.pose(1.39, true, false, skin()).0, 0.0);
+        bar.pose(1.4, true, false, skin());
+        assert!((bar.pose(1.6, true, false, skin()).0 - 1.0).abs() < 0.001);
+        bar.pose(2.0, false, false, skin());
+        assert_eq!(bar.pose(3.99, false, false, skin()).0, 1.0);
+        bar.pose(4.0, false, false, skin());
+        assert!(bar.pose(4.2, false, false, skin()).0.abs() < 0.001);
     }
 }

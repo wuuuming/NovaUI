@@ -280,12 +280,14 @@ impl Ui {
         let dismissed = self.press_outside(target, ix, iy);
         let scroller =
             self.nearest(target, |e| e.scroll_events()).or_else(|| self.tree.hit(ix, iy, |e| e.scroll_events()));
-        if let Some(s) = scroller {
-            self.events.push(Event::Scroll { id: s, phase: Scroll::Hold });
-            let now = self.now;
-            if self.touch.moving.iter().any(|&(m, until)| m == s && until > now) {
-                self.touch.phase = Phase::Caught { scroller: s, y };
-                return;
+        if !dismissed {
+            if let Some(s) = scroller {
+                self.events.push(Event::Scroll { id: s, phase: Scroll::Hold });
+                let now = self.now;
+                if self.touch.moving.iter().any(|&(m, until)| m == s && until > now) {
+                    self.touch.phase = Phase::Caught { scroller: s, y };
+                    return;
+                }
             }
         }
         let drag = target.filter(|&t| self.tree.el(t).drag_events());
@@ -358,7 +360,7 @@ impl Ui {
                     self.events.push(Event::DragStart { id: d, x: fx, y: fy });
                     self.events.push(Event::Drag { id: d, x: ix, y: iy });
                     self.touch.phase = Phase::Dragging { id: d };
-                } else if let Some(s) = p.scroller {
+                } else if let Some(s) = p.scroller.filter(|_| !p.dismissed) {
                     if let Some(s) = p.shown.take() {
                         self.set_pressed(s, false);
                     }
@@ -529,10 +531,12 @@ impl Ui {
         match &mut self.touch.phase {
             Phase::Dragging { id } if gone(*id) => {
                 let id = *id;
+                self.touch.active = None;
                 self.touch.phase = Phase::Idle;
                 self.events.push(Event::DragCancel { id });
             }
             Phase::Panning { scroller, .. } | Phase::Caught { scroller, .. } if gone(*scroller) => {
+                self.touch.active = None;
                 self.touch.phase = Phase::Idle;
             }
             Phase::Pressed(p) => {
@@ -542,7 +546,11 @@ impl Ui {
                         p.engaged = false;
                     }
                 }
-                for id in [&mut p.target, &mut p.drag, &mut p.scroller, &mut p.shown] {
+                if p.target.is_some_and(gone) {
+                    p.target = None;
+                    p.holds = false;
+                }
+                for id in [&mut p.drag, &mut p.scroller, &mut p.shown] {
                     if id.is_some_and(gone) {
                         *id = None;
                     }

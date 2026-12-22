@@ -79,7 +79,11 @@ Pacing: a flip-model swap chain with `SetMaximumFrameLatency(1)`, where the host
 
 ## 3 Elements
 
-- Storage is a slot vector with generation-checked `Id`s and free-list reuse. Children are ordered vectors.
+- Storage is a slot vector with generation-checked `Id`s and free-list reuse, paired with an SoA
+  4-ary BVH spatial index (`BvhLevel`) and inline `Damage` rects. Hot fields and `VisualHot` stay
+  inline inside `El`, while rarely changed payloads (`Layout`, `Content`, `VisualExtra`,
+  `UnitSrc`, `Action`, `Semantics`) are boxed off-line for cache locality. Children are ordered
+  vectors.
   Every public `Tree` entry goes from an `Id` to its slot through one check (`Tree::slot`): an id
   whose element was removed, even once its slot holds another, reads as an empty element (no
   parent, no children, default values) and changes nothing; `add` under it makes nothing and
@@ -90,7 +94,8 @@ Pacing: a flip-model swap chain with `SetMaximumFrameLatency(1)`, where the host
 - A scroll container is an offset group (or a layer) with a content offset. A virtualized list
   (`widgets::VirtualList`) keeps a screenful of rows (plus one either side), places them by
   translation and reuses a row that leaves the view for one that enters it: scrolling records
-  nothing again. Fixed-pitch lists use `sync` in O(1); variable-height lists use `sync_variable`
+  nothing again. Fixed-pitch lists use `sync` in O(1) (or `sync_laid_out` to fill visible rows
+  after layout); variable-height lists use `sync_variable`
   over a delta-coded `f64` Fenwick tree (O(log N) prefix sums, updates, and binary-lifting row
   lookup) with scroll-anchor compensation when overscan rows above the viewport top change height.
   A place can be carried (a drag to reorder): its row stays live wherever it is,
@@ -167,7 +172,7 @@ Every primitive has the same expression in WGSL (GPU) and in `render::software` 
   shelf-packed; a taller tile takes whole pages), with polarity-aware stem contrast applied at
   blend time. Display text at 96 px and above, scaled units at 48 px and above, and oversized
   vector paths above 256 px are routed to `SlugAtlas` (a bounded 1024×256 `RGBA32F` curve and band
-  table, allocated lazily on GPU), storing each outline once per face and rendering
+  table, allocated lazily on first entry and on GPU), storing each outline once per face and rendering
   resolution-independently at any size or affine transform without consuming A8 atlas space. When the A8 atlas is full the page
   used longest ago is evicted, preferring pages no element shows: its tiles and the paragraphs
   using them go, and the elements that showed glyphs from it are painted again in the same frame. A
@@ -192,7 +197,9 @@ Column #face { align: center; gap: 16;
 }
 ```
 
-- `$name` is a binding. The app sets it with `doc.set(ui, "title", "…")`, and the framework updates only the elements that read it (through the same change flags).
+- `$name` is a binding. The app sets it with `doc.set(ui, "title", "…")`, or caches a `BindId` via
+  `doc.bind_handle("title")` and calls `doc.set_id(ui, handle, "…")` on hot paths to avoid string
+  lookups. Either way, the framework updates only the elements that read it (through the same change flags).
 - Layout that depends on the window is written in the sheet as expressions: `let`, `latch` (hysteresis: `enter` / `keep`), `tween(value, across, duration)` (eases a value across a flip of `across`; flipped back while it runs, it retraces its curve from where it stands in the time it already went), `window.w/h`, the math functions (`min max clamp pow exp lerp smoothstep smoothstep5 …`) and the operators `?:`, `|| &&`, comparisons, `+ - * /`. Any property can take an expression. On each `Doc::update` the declarations are evaluated in source order, but only when the window size or a binding changed, or while a tween is running; an expression property is re-applied only when its value changes. An app's whole size law (scales, latched breakpoints, blocks placed against each other) can live in its sheet; the app supplies only state (`$panel-open`, `$title-rows` …) and reads `doc.num("panel_x")` where Rust code needs a placed value.
 - `@key` is a string by key (`text: @settings.title`, or `Text @settings.title`): resolved
   through `Ui::t` when applied, and wherever a value goes (a literal, a component argument, a
@@ -428,9 +435,9 @@ UI Automation on Windows (`accesskit_windows`, answering `WM_GETOBJECT`), AT-SPI
 X11 (`accesskit_unix`), in a window whose app asks for it (`Options::accessibility`; without it
 no adapter is made and the system's asks go unanswered). Nothing is built while no client asks: the adapter only notes the
 client's first ask and wakes the loop; that turn sends the whole tree, and from then each turn
-sends, after its frame, the nodes of the elements it changed (every setter that marks an element
-for paint or move, a structure change, an action, semantics, a box that moved) and the focus. A
-client that goes away (Linux) stops it.
+sends, after its frame, a cached incremental diff of the nodes of the elements it changed (every
+setter that marks an element for paint or move, a structure change, an action, semantics, a box
+that moved) and the focus. A client that goes away (Linux) stops it.
 
 - **Nodes.** The root is the window (named by its title). An element is a node when it has a
   written `role` (`none` makes it none) or `label`, is a text field (a password field when
@@ -463,20 +470,24 @@ Win32 host finds the fonts (`text::check_fonts`) on a thread of its own while th
 no window opens without a font. A
 backend makes the built-in programs when it is made and each image effect on its own at the
 first draw after it is registered, whenever that was: one that a backend cannot make has its
-draws skipped there, and nothing else changes. `render::batch::encode` turns primitives into instances and batches for both, so a frame
-issues the same draws on either API. `render::software` is the reference every GPU path is checked against.
+draws skipped there, and nothing else changes. `render::batch::encode` turns primitives into instances and batches in a single pass for both, so a frame
+issues the same draws on either API. D3D11 elides redundant pipeline binds with `StateCache`, updates
+uniforms through a `DYNAMIC` constant buffer, and batches backdrop blur passes. `render::software`
+reuses a persistent `BandPool` across frames and is the reference every GPU path is checked against.
 
 | Backend | Platforms | Window | Notes |
 |---|---|---|---|
 | `d3d11` | Windows | flip-model swap chain shown through DirectComposition, else on the window (§7.1); `Present1` dirty rects, frame-latency object | default on Windows |
 | `vk` | Linux | FIFO swap chain, per-image damage history, BGRA via 1:1 blit | default on Linux. Not built for Windows: a Windows program carries one GPU renderer (D3D11) and its shaders only (HLSL there, SPIR-V elsewhere: `effect_shaders!`) |
-| `sw` | all | GDI (Win32) / `wl_shm` (Wayland) / `XPutImage` (X11) | fallback, reference |
+| `sw` | all | GDI (Win32) / double-buffered `wl_shm_pool` (Wayland) / `XPutImage` (X11) | fallback, reference |
 
-The Vulkan backend keeps every image in `GENERAL` layout with a full memory barrier after each
-pass, records one command buffer per frame and keeps at most one frame in flight; per-frame rings
-(instances, uniforms, descriptor sets, staging) are recycled when that frame's fence signals. Render
-targets use the D3D11 256-px bucket policy. The loader is process-global: drivers keep threads that
-run loader code after a device is destroyed.
+The Vulkan backend keeps every image in `GENERAL` layout with batched pipeline barriers between
+passes, records one command buffer per frame with up to two frames in flight (`FRAMES_IN_FLIGHT = 2`),
+sub-allocates device memory from 16 MiB slabs partitioned by memory type and linearity, reuses
+persistent cached descriptor sets across draws, and tracks async image uploads with generation
+tickets. Per-frame rings (instances, uniforms, staging) are recycled when that frame's fence signals;
+render targets use the D3D11 256-px bucket policy. The loader is process-global: drivers keep threads
+that run loader code after a device is destroyed.
 
 ### 6b.1 HDR output (Windows, D3D11)
 
@@ -565,9 +576,12 @@ GPU, software presents through `wl_shm` on Wayland or an XImage on X11. Windows 
 hardware, then D3D11 WARP, then the software canvas.
 
 Wayland: an xdg-shell toplevel without server decorations; moving and resizing are the
-compositor's (`xdg_toplevel.move` / `.resize`); fractional scale from `wp_fractional_scale_v1`
-with `wp_viewporter`, else the outputs' integer scale; keys through xkbcommon into the
-`input::key` codes. Linux hosts prepare the process environment once
+compositor's (`xdg_toplevel.move` / `.resize`); `xdg_toplevel::State::Suspended` pauses drawing
+via `Host::visible()`; software fallback uses double-buffered persistent `wl_shm_pool` buffers;
+fractional scale from `wp_fractional_scale_v1` with `wp_viewporter`, else the outputs' integer
+scale; keys through xkbcommon into the `input::key` codes. X11 likewise tracks visibility via
+`Host::visible()` and releases its software graphics context cleanly on drop. Linux hosts prepare
+the process environment once
 (`platform::linux::prepare_env`, guarded by `NOVAUI_ENV_READY`), e.g. the NVIDIA Wayland Vulkan
 producer link Debian's 535 packages lack.
 

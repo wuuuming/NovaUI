@@ -18,7 +18,9 @@ A window has one tree of elements, owned by `Ui::tree`. An element is three part
 Elements are made from a sheet (`Doc::build`, `Doc::instantiate`) or in Rust
 (`ui.tree.add(parent, layout, visual, content)`); both give an `Id`. An `Id` is checked: once
 its element is removed, the `Id` refers to nothing, and a stale one is never confused with a new
-element in the same slot.
+element in the same slot. Hot properties stay inline inside `El` while rarely changed payloads
+(`Layout`, `Content`, `VisualExtra`, `Semantics`, `Action`) are boxed off-line for cache locality;
+damage rectangles live inline, and hit testing traverses an SoA 4-ary BVH.
 
 The tree owns its elements. Reading is `ui.tree.el(id)`; every change goes through a `Tree`
 setter (`set_layout`, `set_visual`, `set_content`, `set_text`, `set_opacity`, `set_translate`,

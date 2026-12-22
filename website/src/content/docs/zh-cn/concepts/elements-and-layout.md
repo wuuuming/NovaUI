@@ -15,7 +15,7 @@ sidebar:
 | 外观 | `Visual` | 背景、边框、圆角、阴影、不透明度、裁剪、前景色、材质 |
 | 内容 | `Content` | 无、文字、图标、路径、图片、图片效果 |
 
-元素可以由样式表创建（`Doc::build`、`Doc::instantiate`），也可以在 Rust 里创建（`ui.tree.add(parent, layout, visual, content)`）；两者都返回一个 `Id`。`Id` 带检查：元素被移除后，它的 `Id` 不再指向任何东西，旧 `Id` 也不会和同一槽位里的新元素混淆。
+元素可以由样式表创建（`Doc::build`、`Doc::instantiate`），也可以在 Rust 里创建（`ui.tree.add(parent, layout, visual, content)`）；两者都返回一个 `Id`。`Id` 带检查：元素被移除后，它的 `Id` 不再指向任何东西，旧 `Id` 也不会和同一槽位里的新元素混淆。高频字段内联在 `El` 中，低频字段（`Layout`、`Content`、`VisualExtra`、`Semantics`、`Action`）装箱外置以提升缓存局部性；损坏矩形内联存储，命中测试遍历 SoA 四叉 BVH。
 
 元素归树所有。读用 `ui.tree.el(id)`；所有修改都经过 `Tree` 的 setter（`set_layout`、`set_visual`、`set_content`、`set_text`、`set_opacity`、`set_translate`、`set_lit`、`set_disabled`……），setter 知道这次修改让什么失效：
 

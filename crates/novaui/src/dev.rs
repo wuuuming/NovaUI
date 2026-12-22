@@ -105,9 +105,11 @@ impl Dev {
             return;
         }
         let Some(t) = ui.dev.target.filter(|t| ui.tree.alive(*t)) else {
-            if let Some(o) = ui.dev.outline {
-                ui.tree.set_visible(o, false);
+            for id in [ui.dev.outline, ui.dev.panel].into_iter().flatten() {
+                ui.tree.set_visible(id, false);
             }
+            ui.dev.target = None;
+            ui.dev.shown = None;
             return;
         };
         let r = ui.tree.rect(t);

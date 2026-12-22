@@ -743,11 +743,14 @@ impl Text {
             return None;
         }
         let font = &kept.font;
-        let entry = self.slug.glyph((fam, face, id.0 as u32), || {
-            let o = font.outline(id)?;
-            let curves = crate::render::slug::curves_from_ab_glyph(&o);
-            (!curves.is_empty()).then_some(curves)
-        })?;
+        let entry = self.slug.get_or_insert_with(crate::render::slug::SlugAtlas::new).glyph(
+            (fam, face, id.0 as u32),
+            || {
+                let o = font.outline(id)?;
+                let curves = crate::render::slug::curves_from_ab_glyph(&o);
+                (!curves.is_empty()).then_some(curves)
+            },
+        )?;
         Some((entry, upem))
     }
 
@@ -1204,7 +1207,7 @@ pub struct Text {
     /// The family chosen over the default ones (`set_font`), first in the fallback order.
     font: Option<String>,
     pub(crate) atlas: Vec<u8>,
-    pub(crate) slug: crate::render::slug::SlugAtlas,
+    pub(crate) slug: Option<crate::render::slug::SlugAtlas>,
     slots: HashMap<(u8, u8, u32, u32, u8), Option<Slot>>,
     /// Single-tile AA-EDT SDF halos (`sdf_slot`): a slot's key and padding bucket.
     glows: HashMap<SdfKey, Option<Slot>>,
@@ -1284,7 +1287,7 @@ impl Text {
             system_chain,
             font: None,
             atlas: vec![0; (ATLAS * ATLAS) as usize],
-            slug: crate::render::slug::SlugAtlas::new(),
+            slug: None,
             slots: HashMap::default(),
             glows: HashMap::default(),
             halo: HaloScratch::default(),
@@ -1339,7 +1342,9 @@ impl Text {
         self.families = families;
         self.font = family.map(str::to_owned);
         self.start_over();
-        self.slug.clear();
+        if let Some(slug) = &mut self.slug {
+            slug.clear();
+        }
         self.measures.clear();
         self.shaped.clear();
         self.shaper.clear();
@@ -1362,14 +1367,16 @@ impl Text {
 
     /// Atlas pixels or Slug curve data written that no backend has taken yet.
     pub fn has_uploads(&self) -> bool {
-        !self.uploads.is_empty() || self.slug.has_dirty()
+        !self.uploads.is_empty() || self.slug.as_ref().is_some_and(|s| s.has_dirty())
     }
 
     /// The whole atlas and Slug curve buffer go to the backend again (new backend, device loss).
     pub(crate) fn reupload_all(&mut self) {
         self.uploads.clear();
         self.uploads.push(Rect::new(0, 0, ATLAS, ATLAS));
-        self.slug.reupload_all();
+        if let Some(slug) = &mut self.slug {
+            slug.reupload_all();
+        }
     }
 
     pub(crate) fn take_uploads(&mut self) -> Vec<Rect> {
@@ -1456,11 +1463,13 @@ impl Text {
             {
                 return;
             }
-            let Some(entry) = self.slug.shape(shape.key, || {
-                let mut v = Vec::new();
-                shape.to_quad_curves(&mut v);
-                (!v.is_empty()).then_some(v)
-            }) else {
+            let Some(entry) =
+                self.slug.get_or_insert_with(crate::render::slug::SlugAtlas::new).shape(shape.key, || {
+                    let mut v = Vec::new();
+                    shape.to_quad_curves(&mut v);
+                    (!v.is_empty()).then_some(v)
+                })
+            else {
                 return;
             };
             let sc = size / shape.view;
@@ -2069,7 +2078,7 @@ mod slug_routing {
                 "frame {f}: expected Prim::Slug primitives, got {}",
                 out.len()
             );
-            let dirty = t.slug.take_dirty();
+            let dirty = t.slug.as_mut().and_then(|s| s.take_dirty());
             if f == 0 {
                 assert!(dirty.is_some(), "frame 0 must mark Slug curve data dirty for upload");
             } else {
@@ -2079,6 +2088,6 @@ mod slug_routing {
             t.between_frames();
         }
         assert_eq!(t.stats_rasterized, 0, "fluid resize >= 96 px must use zero A8 atlas tiles");
-        assert!(t.slug.entry_count() > 0, "Slug atlas must cache the heading glyphs");
+        assert!(t.slug.as_ref().is_some_and(|s| s.entry_count() > 0), "Slug atlas must cache the heading glyphs");
     }
 }

@@ -360,8 +360,10 @@ impl Ui {
 
     pub fn set_edit_text(&mut self, id: Id, s: &str) {
         if let Some(e) = self.io.edits.get_mut(&id) {
-            if e.st.text != s {
+            if e.st.text != s || !e.st.preedit.is_empty() {
                 e.st.text = s.to_string();
+                e.st.preedit.clear();
+                e.st.preedit_caret = 0;
                 let n = crate::widgets::text_field::char_len(s);
                 e.st.caret = n;
                 e.st.anchor = n;
@@ -372,13 +374,19 @@ impl Ui {
 
     /// A text field has the focus: the host lets the IME compose (else it is disabled).
     pub(crate) fn ime_on(&self) -> bool {
-        self.focus.is_some_and(|f| self.io.edits.contains_key(&f))
+        self.ime_target().is_some()
+    }
+
+    /// The focused text field that receives IME composition, if any.
+    pub fn ime_target(&self) -> Option<Id> {
+        self.focus.filter(|&f| self.io.edits.contains_key(&f))
     }
 
     /// Field `old` loses the focus: its composition goes, its selection collapses, `Blur`.
     pub(crate) fn edit_blur(&mut self, old: Id) {
         if let Some(e) = self.io.edits.get_mut(&old) {
             e.st.preedit.clear();
+            e.st.preedit_caret = 0;
             e.st.anchor = e.st.caret;
             let action = e.action.clone();
             self.events.push(Event::Blur { id: old, action });
@@ -557,23 +565,38 @@ impl Ui {
         }
     }
 
-    /// When the focused field's caret blinks next: a deadline of the `Ui` (in `next_wake`), served
-    /// by `tick_edits` at the start of the turn.
+    /// When the focused field's caret blinks next: a visual deadline (in `next_wake`), active only
+    /// while the window is focused and no selection hides the caret.
     pub(crate) fn next_blink(&self) -> Option<f64> {
-        self.focus.filter(|f| self.io.edits.contains_key(f)).map(|_| self.last_blink + BLINK)
+        if !self.window.focused {
+            return None;
+        }
+        let f = self.focus?;
+        let e = self.io.edits.get(&f)?;
+        if e.st.has_sel() && e.st.preedit.is_empty() {
+            return None;
+        }
+        Some(self.last_blink + BLINK)
     }
 
-    /// Caret blink; run at the start of every turn (`runner::deliver`).
+    /// Caret blink; run at the start of every turn (`runner::deliver`). Only toggles the caret
+    /// element's visibility without re-shaping the text or re-laying out the field.
     pub(crate) fn tick_edits(&mut self, now: f64) {
         self.now = now;
         self.forget_removed();
+        if !self.window.focused {
+            return;
+        }
         if let Some(f) = self.focus {
             if now - self.last_blink >= BLINK {
                 self.last_blink = now;
-                if let Some(e) = self.io.edits.get_mut(&f) {
+                let update = self.io.edits.get_mut(&f).map(|e| {
                     e.blink_on = !e.blink_on;
+                    (e.caret_el, e.blink_on && (!e.st.has_sel() || !e.st.preedit.is_empty()))
+                });
+                if let Some((caret_el, show)) = update {
+                    self.tree.set_visual(caret_el, |v| v.visible = show);
                 }
-                self.sync_edit(f);
             }
         }
     }
@@ -598,6 +621,8 @@ impl Ui {
             return;
         }
         let Some(e) = self.io.edits.get_mut(&id) else { return };
+        e.st.preedit.clear();
+        e.st.preedit_caret = 0;
         let mut b = [0u8; 4];
         e.st.insert(c.encode_utf8(&mut b));
         self.edit_changed(id);
@@ -618,6 +643,8 @@ impl Ui {
     pub(crate) fn edit_insert(&mut self, f: Id, s: &str) {
         let clean: String = s.chars().filter(|c| !c.is_control()).collect();
         let Some(e) = self.io.edits.get_mut(&f) else { return };
+        e.st.preedit.clear();
+        e.st.preedit_caret = 0;
         e.st.insert(&clean);
         self.edit_changed(f);
     }
@@ -627,8 +654,13 @@ impl Ui {
         use crate::input::key::{self, BACKSPACE, DELETE, END, ENTER, ESCAPE, HOME, LEFT, RIGHT};
         use crate::widgets::text_field::{char_len, grapheme_left, grapheme_right, word_left, word_right};
         let Some(e) = self.io.edits.get_mut(&id) else { return false };
-        // While the IME composes, its keys are its own.
+        // While the IME composes, its keys are its own; Escape clears a stuck composition.
         if !e.st.preedit.is_empty() {
+            if vk == ESCAPE {
+                e.st.preedit.clear();
+                e.st.preedit_caret = 0;
+                self.edit_changed_caret(id);
+            }
             return true;
         }
         let secret = e.secret;
@@ -730,9 +762,12 @@ impl Ui {
                 // under the field steps with them, as under WinUI's editable ComboBox).
                 // (Windows' numbering: the keys from `)` to `Z`, the punctuation keys, the
                 // number pad.)
-                return !mods.ctrl && !mods.alt && (vk == key::SPACE || (0x29..=0x5A).contains(&vk))
-                    || (0xBA..=0xE2).contains(&vk)
-                    || (0x60..=0x6F).contains(&vk);
+                return !mods.ctrl
+                    && !mods.alt
+                    && (vk == key::SPACE
+                        || (0x29..=0x5A).contains(&vk)
+                        || (0xBA..=0xE2).contains(&vk)
+                        || (0x60..=0x6F).contains(&vk));
             }
         }
         true
@@ -786,5 +821,25 @@ mod tests {
         e.preedit = "zhong".into();
         assert_eq!(e.shown(), "azhongb");
         assert_eq!(e.text, "ab");
+    }
+
+    #[test]
+    fn ctrl_punctuation_is_not_swallowed_and_set_text_clears_preedit() {
+        let mut ui = Ui::new(200, 100, 1.0);
+        let root = ui.tree.root();
+        let field = ui.tree.add(root, Layout::default(), Visual::default(), Content::None);
+        ui.make_edit(field, TextContent::default(), [1.0; 4], [0.5; 4], "q");
+        ui.focus_by_key(field);
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        assert!(!ui.edit_key(field, 0xBB, ctrl), "Ctrl+= must pass through as a shortcut");
+        assert!(!ui.edit_key(field, 0xBD, ctrl), "Ctrl+- must pass through as a shortcut");
+        assert!(!ui.edit_key(field, 0x6B, ctrl), "Ctrl+NumpadAdd must pass through as a shortcut");
+        ui.input(crate::input::Input::Preedit("ni".into(), 2));
+        ui.set_edit_text(field, "new");
+        assert!(ui.io.edits[&field].st.preedit.is_empty());
+        assert_eq!(ui.io.edits[&field].st.preedit_caret, 0);
+        ui.input(crate::input::Input::Preedit("hao".into(), 3));
+        assert!(ui.edit_key(field, crate::input::key::ESCAPE, Mods::default()));
+        assert!(ui.io.edits[&field].st.preedit.is_empty());
     }
 }

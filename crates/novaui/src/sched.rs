@@ -11,7 +11,9 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+
+type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -123,10 +125,18 @@ impl Timer {
 
 // ---- tickers --------------------------------------------------------------------------------
 
+/// A ticker's schedule mode: stopped, every refresh, or waiting until a host time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TickMode {
+    Off,
+    EveryFrame,
+    NotBefore(f64),
+}
+
 pub(crate) struct TickerSlot {
-    running: Cell<bool>,
-    /// Running, it delivers from this host time on (`Clock::frame_at`); `None`: at once.
-    not_before: Cell<Option<f64>>,
+    mode: Cell<TickMode>,
+    /// Delivered since its clock was last settled.
+    fired: Cell<bool>,
     msg: Message,
     site: Site,
 }
@@ -138,32 +148,29 @@ pub struct Ticker(Rc<TickerSlot>);
 
 impl Ticker {
     pub fn start(&self) {
-        self.0.running.set(true);
+        self.0.mode.set(TickMode::EveryFrame);
     }
 
     pub fn stop(&self) {
-        self.0.running.set(false);
+        self.0.mode.set(TickMode::Off);
     }
 
     /// Starts or stops it.
     pub fn run(&self, on: bool) {
-        self.0.running.set(on);
+        self.0.mode.set(if on { TickMode::EveryFrame } else { TickMode::Off });
     }
 
     pub fn running(&self) -> bool {
-        self.0.running.get()
+        !matches!(self.0.mode.get(), TickMode::Off)
     }
 }
 
 // ---- clocks ---------------------------------------------------------------------------------
 
 /// What a clock was asked this turn, and the deadlines it holds.
-#[derive(Default)]
 struct ClockAsks {
-    /// A frame was asked for this turn.
-    frame: bool,
-    /// A frame was asked for this turn, not before this time (`Clock::frame_at`).
-    frame_at: Option<f64>,
+    /// The frame mode asked for this turn.
+    frame: TickMode,
     /// This turn's asks, merged in when the clock is settled.
     ask_at: Option<f64>,
     ask_within: Option<(f64, f64)>,
@@ -171,6 +178,12 @@ struct ClockAsks {
     at: Option<f64>,
     /// A soft one: any time in the window (it may share a wake with another timer).
     within: Option<(f64, f64)>,
+}
+
+impl Default for ClockAsks {
+    fn default() -> Self {
+        ClockAsks { frame: TickMode::Off, ask_at: None, ask_within: None, at: None, within: None }
+    }
 }
 
 pub(crate) struct ClockSlot {
@@ -222,7 +235,7 @@ fn earlier(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<(f64, f64)> {
 impl Clock {
     /// Something moves: another frame after this one.
     pub fn frame(&self) {
-        self.0.asks.borrow_mut().frame = true;
+        self.0.asks.borrow_mut().frame = TickMode::EveryFrame;
     }
 
     /// Something moves, but shows nothing new before host time `t` (s): the next frame at or
@@ -231,7 +244,11 @@ impl Clock {
     /// cannot draw (a deadline, `at`, is served even then).
     pub fn frame_at(&self, t: f64) {
         let mut a = self.0.asks.borrow_mut();
-        a.frame_at = Some(earliest(a.frame_at, t));
+        a.frame = match a.frame {
+            TickMode::EveryFrame => TickMode::EveryFrame,
+            TickMode::NotBefore(old) => TickMode::NotBefore(old.min(t)),
+            TickMode::Off => TickMode::NotBefore(t),
+        };
     }
 
     /// Look again at host time `t` (s).
@@ -269,9 +286,15 @@ impl Clock {
     /// Turns this turn's asks into the ticker and the timer, at `now`.
     fn settle(&self, now: f64) {
         let mut a = self.0.asks.borrow_mut();
-        let (frame, frame_at) = (std::mem::take(&mut a.frame), a.frame_at.take());
-        self.0.ticker.run(frame || frame_at.is_some());
-        self.0.ticker.0.not_before.set(if frame { None } else { frame_at.filter(|&t| t > now) });
+        let asked = std::mem::replace(&mut a.frame, TickMode::Off);
+        let fired = self.0.ticker.0.fired.replace(false);
+        if fired || !matches!(asked, TickMode::Off) {
+            let next = match asked {
+                TickMode::NotBefore(t) if t <= now => TickMode::EveryFrame,
+                other => other,
+            };
+            self.0.ticker.0.mode.set(next);
+        }
         // The timer fired: the deadlines it served are gone (this turn ran their owner's work).
         if !self.0.timer.armed() {
             a.at = a.at.filter(|&t| t > now);
@@ -297,33 +320,25 @@ impl Clock {
 pub(crate) struct SubSlot {
     /// Already queued in this round of the flush (a subscriber hears a model once per round).
     queued: Cell<bool>,
-    /// Topological priority depth (lower settles first; default 0).
-    depth: u16,
+    /// Dropped by its owner: skipped if still sitting in `NOTIFIED`.
+    cancelled: Cell<bool>,
     msg: Message,
 }
 
 /// A subscription to a `Model`: its message is delivered in the same turn the model changes
 /// (phase 3, the flush), once per round however many times the model changed. Dropping it
 /// unsubscribes.
-pub struct Subscription(#[allow(dead_code)] Rc<SubSlot>);
+pub struct Subscription(Rc<SubSlot>);
 
-struct NotifiedQueue {
-    queue: Vec<Rc<SubSlot>>,
-    /// True when any queued slot has `depth > 0`; skips sorting in O(1) on the depth-0 fast path.
-    has_ordered: bool,
-    /// Reusable `(depth, original_index)` scratch buffer for zero-alloc stable depth ordering.
-    order: Vec<(u16, usize)>,
-}
-
-impl NotifiedQueue {
-    const fn new() -> Self {
-        NotifiedQueue { queue: Vec::new(), has_ordered: false, order: Vec::new() }
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.0.cancelled.set(true);
     }
 }
 
 thread_local! {
-    /// Subscribers whose model changed, not yet delivered (the flush's queue).
-    static NOTIFIED: RefCell<NotifiedQueue> = const { RefCell::new(NotifiedQueue::new()) };
+    /// Subscribers whose model changed, not yet delivered (FIFO flush queue).
+    static NOTIFIED: RefCell<Vec<Rc<SubSlot>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A model's subscribers.
@@ -338,13 +353,7 @@ impl std::fmt::Debug for Subscribers {
 
 impl Subscribers {
     pub(crate) fn add(&mut self, msg: Message) -> Subscription {
-        self.add_ordered(msg, 0)
-    }
-
-    /// Subscribes at topological priority `depth`: lower depths are delivered before higher depths
-    /// in the same flush round, preserving FIFO registration order within each depth.
-    pub(crate) fn add_ordered(&mut self, msg: Message, depth: u16) -> Subscription {
-        let slot = Rc::new(SubSlot { queued: Cell::new(false), depth, msg });
+        let slot = Rc::new(SubSlot { queued: Cell::new(false), cancelled: Cell::new(false), msg });
         register(&mut self.0, &slot);
         Subscription(slot)
     }
@@ -354,54 +363,38 @@ impl Subscribers {
         if self.0.is_empty() {
             return;
         }
-        crate::audit::contract!(
-            phase() != Phase::Measure,
-            "a model with subscribers changed in after_layout (runtime.md: phase 5 must not notify models; it would restart the flush)"
-        );
+        let mut live = false;
         NOTIFIED.with(|q| {
             let mut nq = q.borrow_mut();
             each_live(&mut self.0, |s| {
+                live = true;
                 if !s.queued.replace(true) {
-                    if s.depth > 0 {
-                        nq.has_ordered = true;
-                    }
-                    nq.queue.push(s);
+                    nq.push(s);
                 }
             });
         });
+        crate::audit::contract!(
+            !live || phase() != Phase::Measure,
+            "a model with subscribers changed in after_layout (runtime.md: phase 5 must not notify models; it would restart the flush)"
+        );
     }
 }
 
 /// Whether a model change waits for the flush.
 pub(crate) fn notified() -> bool {
-    NOTIFIED.with(|q| !q.borrow().queue.is_empty())
+    NOTIFIED.with(|q| !q.borrow().is_empty())
 }
 
-/// The flush's next round: the subscribers notified since the last round, stably ordered by
-/// ascending `depth` (FIFO without sorting when all queued subscribers have `depth == 0`).
+/// The flush's next round: the subscribers notified since the last round, in FIFO order.
 pub(crate) fn take_notified(out: &mut Vec<Message>) {
     NOTIFIED.with(|q| {
         let mut nq = q.borrow_mut();
-        let ordered = std::mem::replace(&mut nq.has_ordered, false);
-        if !ordered || nq.queue.len() <= 1 {
-            for s in nq.queue.drain(..) {
-                s.queued.set(false);
+        for s in nq.drain(..) {
+            s.queued.set(false);
+            if !s.cancelled.get() {
                 out.push(s.msg.clone());
             }
-            return;
         }
-        let NotifiedQueue { queue, order, .. } = &mut *nq;
-        order.clear();
-        order.extend(queue.iter().enumerate().map(|(i, s)| (s.depth, i)));
-        // Unique original indices make in-place unstable sort strictly stable by `depth` with
-        // zero heap allocations.
-        order.sort_unstable();
-        for (_, idx) in order.drain(..) {
-            let s = &queue[idx];
-            s.queued.set(false);
-            out.push(s.msg.clone());
-        }
-        queue.clear();
     });
 }
 
@@ -498,7 +491,7 @@ struct Shared {
     done: Mutex<Vec<Done>>,
     /// `done.len()`, readable without the lock.
     done_n: AtomicUsize,
-    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    hub: Arc<WakeHub>,
 }
 
 pub(crate) struct TaskSlot {
@@ -542,13 +535,13 @@ pub(crate) struct Pool {
 const BACKGROUND_CAPACITY: usize = 256;
 
 impl Pool {
-    fn new(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Pool {
+    fn new(hub: Arc<WakeHub>) -> Pool {
         let shared = Arc::new(Shared {
             queues: Mutex::new(Queues::default()),
             ready: Condvar::new(),
             done: Mutex::new(Vec::new()),
             done_n: AtomicUsize::new(0),
-            wake: Mutex::new(wake),
+            hub,
         });
         // Leave a core for the UI thread and one for audio; at least one worker, at most four.
         let n = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(2).clamp(1, 4);
@@ -563,7 +556,7 @@ impl Pool {
         if workers == 0 {
             eprintln!("novaui: no worker thread; tasks run on the UI thread");
         }
-        Pool { shared, workers, next: 1, tasks: HashMap::new(), background_capacity: BACKGROUND_CAPACITY }
+        Pool { shared, workers, next: 1, tasks: HashMap::default(), background_capacity: BACKGROUND_CAPACITY }
     }
 
     /// No worker runs the queued work: the UI thread must (`take_done`).
@@ -610,9 +603,12 @@ fn run(s: &Shared, work: Work) {
         // A task that panics delivers nothing; later tasks still run.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(q.job)).ok().flatten()
     };
-    s.done.lock().unwrap().push((q.id, result));
-    s.done_n.fetch_add(1, Ordering::Release);
-    if let Some(w) = s.wake.lock().unwrap().as_ref() {
+    {
+        let mut d = s.done.lock().unwrap_or_else(|e| e.into_inner());
+        d.push((q.id, result));
+        s.done_n.store(d.len(), Ordering::Release);
+    }
+    if let Some(w) = s.hub.host.get() {
         w();
     }
 }
@@ -750,7 +746,6 @@ pub(crate) struct Sched {
     wakers: Vec<(std::sync::Weak<WakeSlot>, Message, Site)>,
     hub: Arc<WakeHub>,
     pool: Option<Pool>,
-    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Host time of the last ticker delivery.
     last_tick: f64,
 }
@@ -764,7 +759,6 @@ impl Default for Sched {
             wakers: Vec::new(),
             hub: Default::default(),
             pool: None,
-            wake: None,
             last_tick: f64::NEG_INFINITY,
         }
     }
@@ -772,11 +766,7 @@ impl Default for Sched {
 
 impl Sched {
     pub(crate) fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        if let Some(p) = &self.pool {
-            *p.shared.wake.lock().unwrap() = Some(wake.clone());
-        }
-        let _ = self.hub.host.set(wake.clone());
-        self.wake = Some(wake);
+        let _ = self.hub.host.set(wake);
     }
 
     pub(crate) fn waker(&mut self, msg: Message, site: Site) -> Waker {
@@ -809,7 +799,7 @@ impl Sched {
     }
 
     pub(crate) fn ticker(&mut self, msg: Message, site: Site) -> Ticker {
-        let slot = Rc::new(TickerSlot { running: Cell::new(false), not_before: Cell::new(None), msg, site });
+        let slot = Rc::new(TickerSlot { mode: Cell::new(TickMode::Off), fired: Cell::new(false), msg, site });
         register(&mut self.tickers, &slot);
         Ticker(slot)
     }
@@ -829,8 +819,8 @@ impl Sched {
 
     /// The worker pool, made with the first task or queue.
     fn pool(&mut self) -> &mut Pool {
-        let wake = self.wake.clone();
-        self.pool.get_or_insert_with(|| Pool::new(wake))
+        let hub = self.hub.clone();
+        self.pool.get_or_insert_with(|| Pool::new(hub))
     }
 
     pub(crate) fn queue(&mut self, capacity: usize) -> Queue {
@@ -932,16 +922,23 @@ impl Sched {
 
     /// A running ticker wants the next frame at `now`.
     pub(crate) fn ticking(&self, now: f64) -> bool {
-        self.tickers
-            .iter()
-            .any(|w| w.upgrade().is_some_and(|t| t.running.get() && t.not_before.get().is_none_or(|nb| nb <= now)))
+        self.tickers.iter().any(|w| {
+            w.upgrade().is_some_and(|t| match t.mode.get() {
+                TickMode::EveryFrame => true,
+                TickMode::NotBefore(nb) => nb <= now,
+                TickMode::Off => false,
+            })
+        })
     }
 
     /// The earliest time a running ticker that waits (`Clock::frame_at`) delivers from.
     pub(crate) fn next_waiting_tick(&self, now: f64) -> Option<f64> {
         self.tickers
             .iter()
-            .filter_map(|w| w.upgrade().filter(|t| t.running.get())?.not_before.get().filter(|&nb| nb > now))
+            .filter_map(|w| match w.upgrade()?.mode.get() {
+                TickMode::NotBefore(nb) if nb > now => Some(nb),
+                _ => None,
+            })
             .reduce(f64::min)
     }
 
@@ -963,7 +960,13 @@ impl Sched {
         }
         let n = out.len();
         each_live(&mut self.tickers, |t| {
-            if t.running.get() && t.not_before.get().is_none_or(|nb| nb <= now) {
+            let due = match t.mode.get() {
+                TickMode::EveryFrame => true,
+                TickMode::NotBefore(nb) => nb <= now,
+                TickMode::Off => false,
+            };
+            if due {
+                t.fired.set(true);
                 out.push((t.msg.clone(), t.site));
             }
         });
@@ -984,7 +987,12 @@ impl Sched {
         if pool.shared.done_n.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut done = std::mem::take(&mut *pool.shared.done.lock().unwrap());
+        let mut done = {
+            let mut d = pool.shared.done.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = std::mem::take(&mut *d);
+            pool.shared.done_n.store(0, Ordering::Release);
+            taken
+        };
         let mut k = 0;
         while k < done.len() && (k == 0 || std::time::Instant::now() < budget) {
             let (id, r) = (done[k].0, done[k].1.take());
@@ -996,13 +1004,12 @@ impl Sched {
             }
         }
         let rest = done.split_off(k);
-        let left = rest.len();
-        if left > 0 {
-            let mut d = pool.shared.done.lock().unwrap();
+        if !rest.is_empty() {
+            let mut d = pool.shared.done.lock().unwrap_or_else(|e| e.into_inner());
             let newer = std::mem::replace(&mut *d, rest);
             d.extend(newer);
+            pool.shared.done_n.store(d.len(), Ordering::Release);
         }
-        pool.shared.done_n.fetch_sub(k, Ordering::AcqRel);
     }
 }
 
@@ -1037,7 +1044,7 @@ mod tests {
 
     fn turn(ui: &mut Ui, app: &mut Log, now: f64) -> Vec<Msg> {
         ui.now = now;
-        crate::runner::deliver(ui, app, 1.0 / 60.0);
+        crate::runner::deliver(ui, app, 1.0 / 60.0, true);
         std::mem::take(&mut app.0)
     }
 
@@ -1173,65 +1180,6 @@ mod tests {
     }
 
     #[test]
-    fn ordered_subscribers_settle_diamond_without_glitches() {
-        use super::Subscribers;
-        use std::rc::Rc;
-
-        #[derive(Debug, PartialEq, Clone, Copy)]
-        enum Node {
-            Left,
-            Right,
-            Mid,
-            View,
-            View2,
-        }
-
-        struct Diamond {
-            source: i32,
-            left: i32,
-            right: i32,
-            mid: i32,
-            order: Vec<Node>,
-            observed: Vec<(i32, i32, i32, i32)>,
-        }
-
-        impl App for Diamond {
-            fn init(&mut self, _: &mut Ui) {}
-            fn event(&mut self, _: &mut Ui, ev: Event) {
-                let Event::Message(m) = ev else { return };
-                let &node = m.downcast_ref::<Node>().unwrap();
-                self.order.push(node);
-                match node {
-                    Node::Left => self.left = self.source * 2,
-                    Node::Right => self.right = self.source + 10,
-                    Node::Mid => self.mid = self.left + self.right,
-                    Node::View | Node::View2 => self.observed.push((self.source, self.left, self.right, self.mid)),
-                }
-            }
-            fn nc_hit(&self, _: &Ui, _: i32, _: i32) -> NcHit {
-                NcHit::Client
-            }
-        }
-
-        let mut ui = Ui::new(100, 100, 1.0);
-        let mut subs = Subscribers::default();
-        // Register in reverse topological order: depth 2, depth 1, then depth 0 (two siblings).
-        let _s_view = subs.add_ordered(Rc::new(Node::View), 2);
-        let _s_mid = subs.add_ordered(Rc::new(Node::Mid), 1);
-        let _s_view2 = subs.add_ordered(Rc::new(Node::View2), 2);
-        let _s_left = subs.add_ordered(Rc::new(Node::Left), 0);
-        let _s_right = subs.add_ordered(Rc::new(Node::Right), 0);
-
-        let mut app = Diamond { source: 5, left: 0, right: 0, mid: 0, order: Vec::new(), observed: Vec::new() };
-        subs.notify();
-        subs.notify(); // Duplicate notify in the same round stays coalesced.
-        crate::runner::deliver(&mut ui, &mut app, 1.0 / 60.0);
-
-        assert_eq!(app.order, [Node::Left, Node::Right, Node::Mid, Node::View, Node::View2]);
-        assert_eq!(app.observed, [(5, 10, 15, 25), (5, 10, 15, 25)]);
-    }
-
-    #[test]
     fn depth_zero_subscribers_keep_fifo_order() {
         use super::{take_notified, Subscribers};
         use std::rc::Rc;
@@ -1253,5 +1201,32 @@ mod tests {
         take_notified(&mut out);
         let vals: Vec<u32> = out.iter().map(|m| *m.downcast_ref::<u32>().unwrap()).collect();
         assert_eq!(vals, [1, 3]);
+    }
+
+    #[test]
+    fn clock_frame_at_survives_an_unrelated_settle_before_its_time() {
+        let (mut ui, mut app) = (Ui::new(100, 100, 1.0), Log::default());
+        let c = ui.clock(Msg::Tick);
+        let _go = ui.schedule(0.0, Msg::Timer);
+        c.frame_at(0.5);
+        assert_eq!(turn(&mut ui, &mut app, 0.0), [Msg::Timer]);
+        assert!(c.ticking());
+        let _other = ui.schedule(0.1, Msg::Timer);
+        assert_eq!(turn(&mut ui, &mut app, 0.1), [Msg::Timer]);
+        assert!(c.ticking(), "an unrelated settle must not cancel an unfired frame_at");
+        assert_eq!(ui.next_wake(), Some(0.5));
+        assert_eq!(turn(&mut ui, &mut app, 0.5), [Msg::Tick]);
+        assert!(!c.ticking());
+    }
+
+    #[test]
+    fn dropping_a_subscription_cancels_a_queued_delivery_in_the_same_round() {
+        let mut m = Model::new(0);
+        let sub = m.subscribe(Msg::Changed);
+        m.set(1);
+        drop(sub);
+        let mut out = Vec::new();
+        super::take_notified(&mut out);
+        assert!(out.is_empty(), "a dropped subscription must not deliver after notify");
     }
 }

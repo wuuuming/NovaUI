@@ -296,7 +296,7 @@ impl Ui {
                 self.set_hover(x, y);
             }
             // A held button keeps the pointer (the host has the capture).
-            Input::Leave if self.gesture != Pointer::Idle => {}
+            Input::Leave if self.gesture != Pointer::Idle || self.middle_down => {}
             Input::Leave => {
                 self.pointer = None;
                 self.set_hover(-100000, -100000);
@@ -375,12 +375,13 @@ impl Ui {
                 }
                 self.touch.last_was_touch = false;
                 self.set_hover(x, y);
-                if let Some(t) = self.tree.hit(x, y, |e| e.takes_pointer()) {
+                let dbl = self.tree.hit(x, y, |e| e.takes_pointer()).filter(|&t| !self.tree.el(t).disabled());
+                // A double click is also a press (Windows sends DBLCLK in place of the 2nd DOWN).
+                self.input(Input::Down(x, y, MouseButton::Left));
+                if let Some(t) = dbl.filter(|_| !self.dismissing) {
                     let action = self.tree.el(t).action().cloned();
                     self.events.push(Event::DoubleClick { id: t, action });
                 }
-                // A double click is also a press (Windows sends DBLCLK in place of the 2nd DOWN).
-                self.input(Input::Down(x, y, MouseButton::Left));
                 // In a field it selects the word under the pointer; moves do not extend it.
                 if let Pointer::Selecting { field } = self.gesture {
                     self.select_word(field, x);
@@ -408,7 +409,7 @@ impl Ui {
             Input::Key(crate::dev::INSPECT_KEY, _) => crate::dev::Dev::toggle(self),
             Input::Mods(m) => self.press_mods = m,
             Input::Key(vk, mods) => {
-                if let Some(f) = self.focus {
+                if let Some(f) = self.focus.filter(|&f| !self.tree.el(f).disabled()) {
                     if self.edit_key(f, vk, mods) {
                         return;
                     }
@@ -419,13 +420,13 @@ impl Ui {
                 self.events.push(Event::Key { vk, mods });
             }
             Input::Char(c) => {
-                if let Some(f) = self.focus {
+                if let Some(f) = self.focus.filter(|&f| !self.tree.el(f).disabled()) {
                     self.edit_char(f, c);
                 }
             }
             Input::Files(p) => self.events.push(Event::Files(p)),
             Input::Preedit(t, c) => {
-                if let Some(f) = self.focus {
+                if let Some(f) = self.focus.filter(|&f| !self.tree.el(f).disabled()) {
                     if let Some(e) = self.io.edits.get_mut(&f) {
                         if !t.is_empty() && e.st.has_sel() {
                             // Composition replaces the selection, as typing does.
@@ -438,9 +439,10 @@ impl Ui {
                 }
             }
             Input::Commit(t) => {
-                if let Some(f) = self.focus {
+                if let Some(f) = self.focus.filter(|&f| !self.tree.el(f).disabled()) {
                     if let Some(e) = self.io.edits.get_mut(&f) {
                         e.st.preedit.clear();
+                        e.st.preedit_caret = 0;
                     }
                     self.edit_insert(f, &t);
                 }
@@ -472,14 +474,18 @@ impl Ui {
         matches!(self.gesture, Pointer::Dragging { .. }) || self.touch.dragging()
     }
 
-    /// The left button's gesture ends without a drop: what it pressed is let go, and a
-    /// `drag-events` element hears `DragCancel`.
+    /// The pointer's gestures end without a drop: what it pressed is let go, a `drag-events`
+    /// element hears `DragCancel`, and a held middle button hears `MiddleUp`.
     pub(crate) fn cancel_pointer(&mut self) {
         let gesture = self.end_gesture();
         if let Some(id) = gesture.captured() {
             if self.ends_as_drag(gesture, id) {
                 self.events.push(Event::DragCancel { id });
             }
+        }
+        if std::mem::take(&mut self.middle_down) {
+            let (x, y) = self.pointer.unwrap_or((0, 0));
+            self.events.push(Event::MiddleUp { x, y });
         }
     }
 

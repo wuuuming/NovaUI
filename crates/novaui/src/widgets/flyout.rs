@@ -93,28 +93,31 @@ impl Place {
     }
 }
 
+struct PendingOpen {
+    place: Place,
+    entering: bool,
+    enter: Option<(Pose, f32, Ease)>,
+}
+
 /// One flyout's state; its host element and rail are the caller's (passed in, as
 /// `Scrollbar::sync` takes its parts), so it is made before the sheet is.
 #[derive(Default)]
 pub struct Flyout {
     /// Its rows' scroll (dips) and its rail, as everything that scrolls has them.
     pub scroll: Scroller,
-    /// Where it is placed after this turn's layout (`open` → `place`).
-    pending: Option<Place>,
-    /// It was not up when opened: `place` moves it in.
-    entering: bool,
+    /// Pending open waiting for this turn's layout (`open` → `place`).
+    pending: Option<PendingOpen>,
     /// The offset it moved in from, which its leaving reverses (dips).
     rise: f32,
     /// The window's top area it never covers (a title bar), in dips.
     pub top: f32,
-    /// This opening's own entrance (`enter_as`), in place of the slide from its anchor.
-    enter: Option<(Pose, f32, Ease)>,
 }
 
 impl Flyout {
     /// Its rows go (a flyout still leaving is dropped now), for a new opening to fill it. The
     /// app prunes its doc's names after.
     pub fn reset(&mut self, ui: &mut Ui, host: Id) -> Id {
+        self.pending = None;
         let id = host;
         ui.tree.clear_children(id);
         ui.tree.set_visual(id, |v| {
@@ -135,8 +138,8 @@ impl Flyout {
     /// (rebuilt in place: a confirm pending, a rename) keeps it where it is, without motion.
     pub fn open(&mut self, ui: &mut Ui, host: Id, place: Place, anchor: Option<Id>) {
         let id = host;
-        self.entering = !ui.tree.is_up(id);
-        if !self.entering {
+        let entering = !ui.tree.is_up(id);
+        if !entering {
             ui.tree.settle(id);
         }
         ui.tree.set_layout(id, |l| {
@@ -147,20 +150,21 @@ impl Flyout {
             ui.tree.set_layout(c, |l| l.shrink = 0.0);
         }
         ui.add_popup(id, anchor);
-        self.pending = Some(place);
-        self.enter = None;
+        self.pending = Some(PendingOpen { place, entering, enter: None });
     }
 
     /// This opening moves in as `from` over `secs` on `ease` instead of sliding from its anchor
     /// (a drop target that fades in where it stands). Call after `open`.
     pub fn enter_as(&mut self, from: Pose, secs: f32, ease: Ease) {
-        self.enter = Some((from, secs, ease));
+        if let Some(p) = &mut self.pending {
+            p.enter = Some((from, secs, ease));
+        }
     }
 
     /// After the layout barrier: places a flyout opened this turn. Returns whether it wrote
     /// layout (the frame lays it out again).
     pub fn place(&mut self, ui: &mut Ui, host: Id) -> bool {
-        let Some(place) = self.pending.take() else { return false };
+        let Some(PendingOpen { place, entering, enter }) = self.pending.take() else { return false };
         let id = host;
         let s = ui.scale();
         let (win_w, win_h) = (ui.tree.window_size().0 as f32 / s, ui.tree.window_size().1 as f32 / s);
@@ -218,8 +222,8 @@ impl Flyout {
         ui.tree.set_listen(id, Listen::Wheel, scrolls);
         ui.tree.set_listen(id, Listen::Scroll, scrolls);
         self.rise = if side == Side::Above { RISE } else { -RISE };
-        let (from, secs, ease) = self.enter.take().unwrap_or((Pose::clear_y(self.rise), IN_S, IN));
-        if std::mem::take(&mut self.entering) {
+        let (from, secs, ease) = enter.unwrap_or((Pose::clear_y(self.rise), IN_S, IN));
+        if entering {
             ui.tree.enter(id, from, secs, ease, ui.now);
         }
         true
@@ -230,6 +234,7 @@ impl Flyout {
     pub fn close(&mut self, ui: &mut Ui, host: Id) -> Option<f64> {
         let id = host;
         self.pending = None;
+        self.scroll.let_go();
         ui.remove_popup(id);
         if ui.focus.is_some_and(|f| ui.tree.is_descendant(f, id)) {
             ui.set_focus(None);

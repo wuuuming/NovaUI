@@ -21,10 +21,16 @@ pub(super) struct Timing {
 }
 
 impl Timing {
-    pub(super) fn set_on(&mut self, on: bool) {
+    pub(super) fn set_on(&mut self, ctx: &ID3D11DeviceContext, on: bool) {
         self.on = on;
         if !on {
-            self.open = None;
+            if let Some(set) = self.open.take() {
+                // SAFETY: the immediate context on its thread; `set` was begun on this device.
+                unsafe {
+                    ctx.End(&set.2);
+                    ctx.End(&set.0);
+                }
+            }
             self.pending.clear();
             self.spare.clear();
         }

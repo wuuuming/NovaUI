@@ -130,7 +130,7 @@ impl Program {
         for (i, n, bind) in &self.reads {
             let window;
             let v = if *bind {
-                doc.values.get(n)
+                doc.value_of(n)
             } else {
                 match n.as_str() {
                     "window.w" => {
@@ -247,12 +247,12 @@ impl Doc {
         progs[i].stale = true;
         self.units_pending = true;
     }
-    pub(super) fn units_touched(&mut self, binds: &HashSet<String>, moved: &HashSet<String>, all: bool) {
+    pub(super) fn units_touched(&mut self, binds: &[u32], moved: &HashSet<String>, all: bool) {
         for p in &mut self.rec.unit_progs {
             if all
                 || p.fx.iter().flatten().flat_map(|f| &f.reads).any(|(_, k, b)| {
                     if *b {
-                        binds.contains(k)
+                        self.bind_ids.get(k).is_some_and(|id| binds.contains(&id.0))
                     } else {
                         moved.contains(k)
                     }

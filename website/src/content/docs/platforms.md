@@ -11,17 +11,17 @@ is tested against.
 
 | Backend | Platforms | Window | Notes |
 |---|---|---|---|
-| `d3d11` | Windows | flip-model swap chain, `Present1` dirty rectangles, frame-latency object | default on Windows |
-| `vk` | Windows, Linux | FIFO swap chain, damage kept per image | default on Linux; on Windows when `Options::backend` is `BackendKind::Vulkan` |
-| `sw` | all | GDI (Win32) / `XPutImage` (X11) | fallback, reference |
+| `d3d11` | Windows | flip-model swap chain, `Present1` dirty rectangles, frame-latency object, `StateCache`, dynamic constant buffer, batched backdrop passes | default on Windows |
+| `vk` | Linux | FIFO swap chain, 2 frames in flight, 16 MiB slab sub-allocator, batched barriers, persistent descriptor sets, damage kept per image | default on Linux |
+| `sw` | all | GDI (Win32) / double-buffered `wl_shm_pool` (Wayland) / `XPutImage` (X11), persistent `BandPool` | fallback, reference |
 
 ## Hosts
 
 | Host | Selected | Input method | Shadow and edge |
 |---|---|---|---|
 | Win32 | Windows | IMM32: inline composition, the candidate window at the caret | DWM: rounded corners and a 1-px border on Windows 11, a 1-px edge drawn by novaui on Windows 10 |
-| Wayland | a Wayland session | not yet (`text-input-v3`) | client-side; KWin's shadow protocol on KDE |
-| X11 | otherwise, or `NOVAUI_X11=1` | XIM, committed text only | `_KDE_NET_WM_SHADOW` on KWin |
+| Wayland | a Wayland session | `zwp_text_input_v3`: inline composition, candidates at the caret | client-side; KWin's shadow protocol on KDE; pauses drawing when `Suspended` |
+| X11 | otherwise, or `NOVAUI_X11=1` | XIM: over-the-spot at the caret, else on-the-spot | `_KDE_NET_WM_SHADOW` on KWin; tracks visibility via `Host::visible()` and cleans up its software GC on drop |
 
 Every window is frameless: the app draws its title bar and answers `App::nc_hit`. A press on the
 caption is first an ordinary press to the app (it closes a flyout), then the platform's

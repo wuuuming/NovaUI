@@ -7,8 +7,9 @@
 
 use crate::geom::*;
 use crate::render::primitive::*;
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
 const INV_255: f32 = 1.0 / 255.0;
 
@@ -27,9 +28,7 @@ impl Surface {
         self.w = w;
         self.h = h;
         let len = (w.max(0) as usize).saturating_mul(h.max(0) as usize);
-        if self.px.len() < len {
-            self.px.resize(len, 0);
-        }
+        self.px.resize(len, 0);
     }
     fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.w, self.h)
@@ -100,6 +99,151 @@ pub struct Software {
 fn max_worker_threads() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8))
+}
+
+struct PoolState {
+    epoch: u64,
+    next_idx: usize,
+    count: usize,
+    remaining: usize,
+    run: Option<fn(*const (), usize)>,
+    ctx: *const (),
+}
+
+// SAFETY: `ctx` points to a stack-local closure on the dispatching thread, which waits inside
+// `WaitGuard::drop` until `remaining == 0` before returning or unwinding; each worker receives a
+// distinct band index in `0..count` operating on a disjoint row slice.
+unsafe impl Send for PoolState {}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    wake_workers: Condvar,
+    wake_done: Condvar,
+}
+
+struct BandPool {
+    workers: usize,
+    dispatch: Mutex<()>,
+    shared: Arc<PoolShared>,
+}
+
+struct WaitGuard<'a> {
+    shared: &'a PoolShared,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.remaining > 0 {
+            st = self.shared.wake_done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.run = None;
+        st.ctx = std::ptr::null();
+        st.count = 0;
+        st.next_idx = 0;
+    }
+}
+
+impl BandPool {
+    fn new(workers: usize) -> Self {
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                epoch: 0,
+                next_idx: 0,
+                count: 0,
+                remaining: 0,
+                run: None,
+                ctx: std::ptr::null(),
+            }),
+            wake_workers: Condvar::new(),
+            wake_done: Condvar::new(),
+        });
+        let mut spawned = 0usize;
+        for _ in 0..workers {
+            let shared = shared.clone();
+            if std::thread::Builder::new()
+                .name("novaui-sw-band".into())
+                .spawn(move || loop {
+                    let (epoch, idx, run, ctx) = {
+                        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.next_idx >= st.count {
+                            st = shared.wake_workers.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let idx = st.next_idx;
+                        st.next_idx += 1;
+                        (st.epoch, idx, st.run, st.ctx)
+                    };
+                    if let Some(run) = run {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(ctx, idx)));
+                    }
+                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.epoch == epoch && st.remaining > 0 {
+                        st.remaining -= 1;
+                        if st.remaining == 0 {
+                            shared.wake_done.notify_one();
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        BandPool { workers: spawned, dispatch: Mutex::new(()), shared }
+    }
+
+    /// Runs `f(0)..f(count - 1)` on persistent worker threads while the caller runs `f(count)`.
+    /// Falls back to sequential execution when the pool is busy or has no workers.
+    fn dispatch<F: Fn(usize) + Sync>(&self, count: usize, f: &F) {
+        if count == 0 || self.workers == 0 {
+            for i in 0..=count {
+                f(i);
+            }
+            return;
+        }
+        let Ok(_guard) = self.dispatch.try_lock() else {
+            for i in 0..=count {
+                f(i);
+            }
+            return;
+        };
+        fn trampoline<F: Fn(usize) + Sync>(ctx: *const (), idx: usize) {
+            // SAFETY: `ctx` points to the live `f: &F` on the caller's stack; `WaitGuard::drop`
+            // blocks until every worker finishes before returning or unwinding.
+            unsafe { (*(ctx as *const F))(idx) };
+        }
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.epoch = st.epoch.wrapping_add(1);
+            st.next_idx = 0;
+            st.count = count;
+            st.remaining = count;
+            st.run = Some(trampoline::<F>);
+            st.ctx = (f as *const F).cast();
+        }
+        if count == 1 {
+            self.shared.wake_workers.notify_one();
+        } else {
+            self.shared.wake_workers.notify_all();
+        }
+        let wait = WaitGuard { shared: &self.shared };
+        f(count);
+        drop(wait);
+    }
+}
+
+fn band_pool(max_threads: usize) -> &'static BandPool {
+    static POOL: OnceLock<BandPool> = OnceLock::new();
+    POOL.get_or_init(|| BandPool::new(max_threads.saturating_sub(1)))
+}
+
+#[derive(Clone, Copy)]
+struct BandSpec {
+    ptr: usize,
+    len: usize,
+    w: i32,
+    y0: i32,
+    clip: Rect,
 }
 
 /// Exact rounding division by 255 (Blinn, 1995): returns `round(x / 255.0)` for all
@@ -2043,8 +2187,8 @@ impl Software {
     pub fn new(w: i32, h: i32) -> Self {
         Software {
             canvas: Surface::new(w, h),
-            layers: HashMap::new(),
-            images: HashMap::new(),
+            layers: HashMap::default(),
+            images: HashMap::default(),
             atlas: vec![0; (crate::text::ATLAS * crate::text::ATLAS) as usize],
             slug: Vec::new(),
             blur_scratch: Vec::new(),
@@ -2108,7 +2252,7 @@ impl Backend for Software {
         "software"
     }
     fn resize(&mut self, w: i32, h: i32) {
-        self.canvas = Surface::new(w, h);
+        self.canvas.resize_reuse(w, h);
     }
     fn atlas_size(&self) -> i32 {
         crate::text::ATLAS
@@ -2145,18 +2289,23 @@ impl Backend for Software {
         self.slug[start..end].copy_from_slice(&data[start..end]);
     }
     fn layer_alloc(&mut self, id: u32, w: i32, h: i32) {
-        self.layers.insert(id, Surface::new(w, h));
+        match self.layers.get_mut(&id) {
+            Some(s) => s.resize_reuse(w, h),
+            None => {
+                self.layers.insert(id, Surface::new(w, h));
+            }
+        }
     }
     fn layer_free(&mut self, id: u32) {
         self.layers.remove(&id);
     }
     fn image_upload(&mut self, id: u32, w: i32, h: i32, rgba: &[u8]) {
-        let mut s = Surface::new(w, h);
+        let s = self.images.entry(id).or_insert_with(|| Surface::new(0, 0));
+        s.resize_reuse(w, h);
         let count = (w.max(0) as usize).saturating_mul(h.max(0) as usize);
         for (dst, p) in s.px.iter_mut().zip(rgba.chunks_exact(4)).take(count) {
             *dst = argb_of_rgba8(p);
         }
-        self.images.insert(id, s);
     }
     fn image_free(&mut self, id: u32) {
         self.images.remove(&id);
@@ -2187,27 +2336,33 @@ impl Backend for Software {
                 let end_px = (clip.b() * w) as usize;
                 let mut rest = &mut t.px[start_px..end_px];
                 let mut y = clip.y;
-                std::thread::scope(|scope| {
-                    for i in 0..bands {
-                        let bh = base_h + i32::from((i as i32) < rem);
-                        let (band_px, next) = std::mem::take(&mut rest).split_at_mut((bh * w) as usize);
-                        rest = next;
-                        let band_clip = Rect::new(clip.x, y, clip.w, bh);
-                        let mut band = SurfaceBand { w, y0: y, px: band_px };
-                        y += bh;
-                        let mut run = move || {
-                            band.fill(band_clip, c);
-                            for d in draws {
-                                ctx.raster(&mut band, band_clip, off, d);
-                            }
-                        };
-                        if i + 1 < bands {
-                            scope.spawn(run);
-                        } else {
-                            run();
-                        }
+                let mut specs = [BandSpec { ptr: 0, len: 0, w: 0, y0: 0, clip: Rect::EMPTY }; 8];
+                for spec in specs.iter_mut().take(bands) {
+                    let bh = base_h + i32::from(y < clip.y + rem * (base_h + 1));
+                    let (band_px, next) = std::mem::take(&mut rest).split_at_mut((bh * w) as usize);
+                    rest = next;
+                    *spec = BandSpec {
+                        ptr: band_px.as_mut_ptr() as usize,
+                        len: band_px.len(),
+                        w,
+                        y0: y,
+                        clip: Rect::new(clip.x, y, clip.w, bh),
+                    };
+                    y += bh;
+                }
+                let run_band = |idx: usize| {
+                    let s = specs[idx];
+                    // SAFETY: `specs[..bands]` partitions `t.px[start_px..end_px]` into mutually
+                    // disjoint row slices; each `idx` runs on exactly one thread while the caller
+                    // waits inside `BandPool::dispatch` until every worker finishes.
+                    let px = unsafe { std::slice::from_raw_parts_mut(s.ptr as *mut u32, s.len) };
+                    let mut band = SurfaceBand { w: s.w, y0: s.y0, px };
+                    band.fill(s.clip, c);
+                    for d in draws {
+                        ctx.raster(&mut band, s.clip, off, d);
                     }
-                });
+                };
+                band_pool(max_worker_threads()).dispatch(bands - 1, &run_band);
             } else {
                 SurfaceBand::full(&mut t).fill(clip, c);
                 for d in draws {
@@ -2228,13 +2383,17 @@ impl Backend for Software {
     }
     fn present(&mut self, _damage: &[Rect]) {
         #[cfg(target_os = "linux")]
-        if let Some(wl) = &self.wayland {
+        if let Some(wl) = &mut self.wayland {
             wl.present(&self.canvas, _damage);
         }
         #[cfg(windows)]
         if let Some(hwnd) = self.hwnd {
             self.blit(hwnd, _damage);
         }
+    }
+    fn trim(&mut self) {
+        self.blur_scratch.clear();
+        self.blur_scratch.shrink_to_fit();
     }
     fn readback(&mut self) -> Vec<u32> {
         self.canvas.px.clone()

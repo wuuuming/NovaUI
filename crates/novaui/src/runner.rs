@@ -101,7 +101,7 @@ pub(crate) fn turn<H: Host + ?Sized>(host: &mut H, ui: &mut Ui, app: &mut dyn Ap
     if let Some(a) = host.access() {
         a.requests(ui);
     }
-    deliver(ui, app, pacer.period);
+    deliver(ui, app, pacer.period, host.visible());
     let mut req = std::mem::take(&mut ui.window.req);
     if ui.window.place.is_some() {
         // An overlay is never minimised, maximised (a caption's double click) or fullscreen.
@@ -186,9 +186,9 @@ pub(crate) fn replace_backend(
     }
 }
 
-/// Seconds from `now` until `t` (at least 0), at most a minute: how long a host sleeps for it.
+/// Seconds from `now` until `t` (at least 0), capped to avoid OS sleep overflow.
 pub(crate) fn secs_until(t: f64, now: f64) -> f64 {
-    (t - now).clamp(0.0, 60.0)
+    (t - now).clamp(0.0, 3600.0)
 }
 
 /// A sleep of `secs` (`None`: until something comes) as `poll`'s `timespec` (`ppoll`).
@@ -222,15 +222,18 @@ impl Pacer {
     /// The next turn's time (`None`: nothing scheduled). `can_draw` is false while the window
     /// cannot show a frame (minimised): only the app's own timers count then.
     pub(crate) fn next_turn(&self, ui: &Ui, can_draw: bool) -> Option<f64> {
-        let wake = if can_draw { ui.next_wake() } else { ui.next_app_wake() };
-        let t = [wake, self.hold.filter(|_| can_draw)].into_iter().flatten().reduce(f64::min)?;
+        if !can_draw {
+            return ui.next_app_wake();
+        }
+        let wake = ui.next_wake();
+        let t = [wake, self.hold].into_iter().flatten().reduce(f64::min)?;
         Some(if self.last_turn_drew { t } else { t.max(self.refresh_after(self.last_turn_at)) })
     }
 
     /// How long a host sleeps before the next turn, in seconds (`None`: until a message comes).
     /// `pending` is true when the host already holds messages or other work for the next turn.
     pub(crate) fn timeout(&self, ui: &Ui, now: f64, can_draw: bool, pending: bool) -> Option<f64> {
-        // Finished tasks and model changes are delivered even while the window cannot draw.
+        // Finished tasks, model changes and queued events are delivered even while the window cannot draw.
         // Tree work the host holds back (`hold`) waits for its refresh: run at once, every turn
         // would hold it again, a spin of empty turns until then.
         // Animations whose last frame drew nothing (an element out of view, a change under a
@@ -238,7 +241,11 @@ impl Pacer {
         // waits for) or a ticker: run at once, they spun empty turns until they ended, ~10 000
         // a second.
         let animation_only = !self.last_turn_drew && ui.only_animating();
-        if pending || ui.sched.pending() || (can_draw && ui.has_work() && self.hold.is_none() && !animation_only) {
+        if pending
+            || ui.sched.pending()
+            || !ui.events.is_empty()
+            || (can_draw && ui.tree.has_work() && self.hold.is_none() && !animation_only)
+        {
             return Some(0.0);
         }
         if can_draw && animation_only && self.hold.is_none() {
@@ -266,7 +273,7 @@ const FLUSH_ROUNDS: usize = 8;
 /// - 3 flush: the subscribers of models changed by 2 (and by 3 itself), each once per round;
 /// - 4–5: layout and `after_layout`, only in a turn that delivered the app something (a turn
 ///   of tree work alone, an exit's end or a caret blink, does not call the app).
-pub(crate) fn deliver<A: App + ?Sized>(ui: &mut Ui, app: &mut A, period: f64) {
+pub(crate) fn deliver<A: App + ?Sized>(ui: &mut Ui, app: &mut A, period: f64, can_draw: bool) {
     use crate::sched::Phase;
     crate::audit::contract!(
         crate::sched::phase() == Phase::Idle,
@@ -290,7 +297,9 @@ pub(crate) fn deliver<A: App + ?Sized>(ui: &mut Ui, app: &mut A, period: f64) {
     ui.sched.take_wakes(&mut msgs);
     let tasks = msgs.len();
     ui.sched.take_timers(ui.now, &mut msgs);
-    ui.sched.take_ticks(ui.now, period, &mut msgs);
+    if can_draw {
+        ui.sched.take_ticks(ui.now, period, &mut msgs);
+    }
     if let Some(tr) = &mut ui.trace {
         for (k, (_, site)) in msgs.iter().enumerate() {
             if k < tasks {
@@ -315,11 +324,13 @@ pub(crate) fn deliver<A: App + ?Sized>(ui: &mut Ui, app: &mut A, period: f64) {
 /// Phase 3: delivers model changes until none is left, at most `FLUSH_ROUNDS` rounds.
 /// Returns whether it delivered anything.
 fn flush<A: App + ?Sized>(ui: &mut Ui, app: &mut A) -> bool {
-    let mut round = Vec::new();
+    let mut round = std::mem::take(&mut ui.flush_buf);
+    round.clear();
     let mut delivered = false;
     for _ in 0..FLUSH_ROUNDS {
         crate::sched::take_notified(&mut round);
         if round.is_empty() {
+            ui.flush_buf = round;
             return delivered;
         }
         delivered = true;
@@ -327,10 +338,11 @@ fn flush<A: App + ?Sized>(ui: &mut Ui, app: &mut A) -> bool {
             app.event(ui, Event::Message(m));
         }
     }
+    ui.flush_buf = round;
     if crate::sched::notified() {
         // A subscriber that changes a model that notifies it back: a cycle. The rest waits for
         // the next turn, so the UI does not hang.
-        debug_assert!(false, "model notifications still pending after {FLUSH_ROUNDS} rounds (a cycle)");
+        crate::audit::contract!(false, "model notifications still pending after {FLUSH_ROUNDS} rounds (a cycle)");
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| eprintln!("novaui: model notifications still pending after {FLUSH_ROUNDS} rounds (a cycle)"));
     }
@@ -392,5 +404,27 @@ mod tests {
         let s = pacer.timeout(&ui, 0.01, true, false);
         assert!(s.is_some_and(|s| s > 0.0 && s <= 1.0 / 240.0), "the next turn waits for the refresh, not {s:?}");
         assert_eq!(pacer.timeout(&ui, 0.01, true, true), Some(0.0), "queued messages still go at once");
+    }
+
+    #[test]
+    fn queued_events_wake_even_while_window_cannot_draw() {
+        let mut ui = Ui::new(100, 100, 1.0);
+        let pacer = Pacer::new(60.0);
+        ui.events.push(Event::WindowFocus(false));
+        assert_eq!(pacer.timeout(&ui, 1.0, false, false), Some(0.0));
+    }
+
+    #[test]
+    fn focus_loss_resets_middle_down_and_emits_middle_up() {
+        let mut ui = Ui::new(100, 100, 1.0);
+        let root = ui.tree.root();
+        let el = ui.tree.add(root, Default::default(), Default::default(), crate::style::Content::None);
+        ui.tree.set_listen(el, crate::element::Listen::Wheel, true);
+        ui.middle_down = true;
+        ui.pointer = Some((10, 20));
+        ui.input(crate::input::Input::Focus(false));
+        assert!(!ui.middle_down);
+        let evs = ui.take_events();
+        assert!(evs.iter().any(|e| matches!(e, Event::MiddleUp { x: 10, y: 20 })));
     }
 }

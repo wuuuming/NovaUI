@@ -25,7 +25,7 @@ Column #face { align: center; gap: 16;
 | `#name` | the element's id: `doc.id("name")` in Rust |
 | `.style` | applies a `style` |
 | `Text "Hello"`, `Icon Play` | the text or the glyph, written after the kind |
-| `$name` | a binding: `doc.set(ui, "name", value)` sets it, and only the elements that read it change |
+| `$name` | a binding: `doc.set(ui, "name", value)` (or cache `doc.bind_handle("name")` as a `BindId` and call `doc.set_id(ui, handle, value)` on hot paths), and only the elements that read it change |
 | `@key` | a string by key, from the app's string tables (`i18n`) |
 | `on-click: name` | a click sends the action `name` to the app |
 | `token name = value;` | a token of the sheet's own, before the theme's |

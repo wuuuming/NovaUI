@@ -48,6 +48,7 @@ struct Atoms {
     max_h: c_ulong,
     max_v: c_ulong,
     fullscreen: c_ulong,
+    hidden: c_ulong,
     moveresize: c_ulong,
     motif_hints: c_ulong,
     clipboard: c_ulong,
@@ -94,6 +95,8 @@ struct SoftwareX11 {
     dpy: *mut xlib::Display,
     win: c_ulong,
     gc: xlib::GC,
+    owns_gc: bool,
+    free_gc: unsafe extern "C" fn(*mut xlib::Display, xlib::GC) -> c_int,
     put: unsafe extern "C" fn(
         *mut xlib::Display,
         c_ulong,
@@ -123,6 +126,16 @@ struct SoftwareX11 {
     /// 0xAARRGGBB is what that visual takes.
     depth: c_uint,
     flush: unsafe extern "C" fn(*mut xlib::Display) -> c_int,
+}
+
+impl Drop for SoftwareX11 {
+    fn drop(&mut self) {
+        if self.owns_gc && !self.gc.is_null() {
+            // SAFETY: created with `XCreateGC` for `self.dpy`; `self.be` is dropped before
+            // `XCloseDisplay` in `run`.
+            unsafe { (self.free_gc)(self.dpy, self.gc) };
+        }
+    }
 }
 
 impl Backend for SoftwareX11 {
@@ -216,6 +229,8 @@ fn make_backend(kind: super::BackendKind, x: &X, w: i32, h: i32) -> Box<dyn Back
             dpy: x.dpy,
             win: x.win,
             gc: (x.xl.XDefaultGC)(x.dpy, screen),
+            owns_gc: false,
+            free_gc: x.xl.XFreeGC,
             put: x.xl.XPutImage,
             create: x.xl.XCreateImage,
             visual: (x.xl.XDefaultVisual)(x.dpy, screen),
@@ -244,6 +259,8 @@ fn transparent_backend(x: &X, w: i32, h: i32) -> Result<Box<dyn Backend>, String
             dpy: x.dpy,
             win: x.win,
             gc: (x.xl.XCreateGC)(x.dpy, x.win, 0, std::ptr::null_mut()),
+            owns_gc: true,
+            free_gc: x.xl.XFreeGC,
             put: x.xl.XPutImage,
             create: x.xl.XCreateImage,
             visual,
@@ -361,7 +378,13 @@ impl X {
             None => ((opts.width as f32 * scale) as u32, (opts.height as f32 * scale) as u32),
         };
         let argb = match overlay {
-            Some(_) => Some(overlay::argb_visual(&xl, dpy, root).ok_or("no 32-bit visual for a transparent window")?),
+            Some(_) => match overlay::argb_visual(&xl, dpy, root) {
+                Some(v) => Some(v),
+                None => {
+                    (xl.XCloseDisplay)(dpy);
+                    return Err("no 32-bit visual for a transparent window".into());
+                }
+            },
             None => None,
         };
         let win = match argb {
@@ -375,6 +398,7 @@ impl X {
             max_h: Self::atom(&xl, dpy, "_NET_WM_STATE_MAXIMIZED_HORZ"),
             max_v: Self::atom(&xl, dpy, "_NET_WM_STATE_MAXIMIZED_VERT"),
             fullscreen: Self::atom(&xl, dpy, "_NET_WM_STATE_FULLSCREEN"),
+            hidden: Self::atom(&xl, dpy, "_NET_WM_STATE_HIDDEN"),
             moveresize: Self::atom(&xl, dpy, "_NET_WM_MOVERESIZE"),
             motif_hints: Self::atom(&xl, dpy, "_MOTIF_WM_HINTS"),
             clipboard: Self::atom(&xl, dpy, "CLIPBOARD"),
@@ -516,9 +540,13 @@ impl X {
     }
 
     /// The window's bounds now (`Window::bounds`): its rectangle on the root while not
-    /// maximized, else the one it had (`was`), with whether it is maximized.
+    /// maximized or fullscreen, else the one it had (`was`), with whether it is maximized.
     unsafe fn bounds(&self, was: Option<super::Bounds>) -> Option<super::Bounds> {
-        if self.is_maximized() {
+        let (maximized, fullscreen, _) = self.wm_states();
+        if fullscreen {
+            return was;
+        }
+        if maximized {
             return was.map(|b| super::Bounds { maximized: true, ..b });
         }
         let (w, h) = self.size();
@@ -583,9 +611,16 @@ impl X {
         atoms
     }
 
-    unsafe fn is_maximized(&self) -> bool {
+    unsafe fn wm_states(&self) -> (bool, bool, bool) {
         let atoms = self.atom_list(self.win, self.atoms.net_wm_state, 64);
-        atoms.contains(&self.atoms.max_h) && atoms.contains(&self.atoms.max_v)
+        let maximized = atoms.contains(&self.atoms.max_h) && atoms.contains(&self.atoms.max_v);
+        let fullscreen = atoms.contains(&self.atoms.fullscreen);
+        let hidden = atoms.contains(&self.atoms.hidden);
+        (maximized, fullscreen, hidden)
+    }
+
+    unsafe fn is_maximized(&self) -> bool {
+        self.wm_states().0
     }
 
     /// `(x, y)` in root coordinates, with the pointer let go so the window manager can take it.
@@ -789,9 +824,8 @@ struct XHost {
     /// The window's size in pixels as last configured.
     size: (i32, i32),
     cursor: Cursor,
-    /// A text field has the focus (`ui.ime_on()`), and the window has it: the input method's
-    /// context has the focus while both do.
-    ime_on: bool,
+    /// The focused text field receiving IME composition, if any.
+    ime_target: Option<crate::Id>,
     focused: bool,
     pressed_in_client: bool,
     caption: CaptionPress,
@@ -810,11 +844,17 @@ struct XHost {
     access: Option<crate::access::Bridge>,
     /// The window is an overlay (`OverlayOptions`).
     overlay: Option<overlay::Overlay>,
+    mapped: bool,
+    hidden: bool,
 }
 
 impl runner::Host for XHost {
     fn access(&mut self) -> Option<&mut crate::access::Bridge> {
         self.access.as_mut()
+    }
+
+    fn visible(&self) -> bool {
+        self.mapped && !self.hidden
     }
 
     fn now(&self) -> f64 {
@@ -950,8 +990,13 @@ impl runner::Host for XHost {
                         }
                     }
                     xlib::Expose => ui.tree.expose(),
+                    xlib::UnmapNotify if ev.unmap.window == self.x.win => self.mapped = false,
+                    xlib::MapNotify if ev.map.window == self.x.win => self.mapped = true,
                     xlib::PropertyNotify if ev.property.atom == self.x.atoms.net_wm_state => {
-                        super::set_maximized(ui, self.x.is_maximized());
+                        let (maximized, fullscreen, hidden) = self.x.wm_states();
+                        super::set_maximized(ui, maximized);
+                        ui.window.fullscreen = fullscreen;
+                        self.hidden = hidden;
                         bounds_changed = true;
                     }
                     xlib::MotionNotify => {
@@ -1037,7 +1082,9 @@ impl runner::Host for XHost {
                         }
                         // Text: through the input method when there is one (a commit comes as a
                         // key press of its own).
-                        let mut text = vec![0u8; 64];
+                        let mut stack_buf = [0u8; 64];
+                        let mut heap_buf: Vec<u8> = Vec::new();
+                        let mut text: &mut [u8] = &mut stack_buf;
                         let mut keysym = 0;
                         let mut status = 0;
                         let ic = self.x.xim.ic();
@@ -1056,7 +1103,8 @@ impl runner::Host for XHost {
                                 if status != -1 || n <= 0 {
                                     break;
                                 }
-                                text = vec![0u8; n as usize];
+                                heap_buf.resize(n as usize, 0);
+                                text = &mut heap_buf;
                             }
                             n
                         } else {
@@ -1082,7 +1130,7 @@ impl runner::Host for XHost {
                     }
                     xlib::FocusIn => {
                         self.focused = true;
-                        self.x.xim.focus(&self.x.xl, self.ime_on, false);
+                        self.x.xim.focus(&self.x.xl, self.ime_target.is_some(), false);
                         ui.input(Input::Focus(true));
                     }
                     xlib::FocusOut => {
@@ -1144,7 +1192,7 @@ impl runner::Host for XHost {
             }
             if let Some(t) = req.title {
                 if let Some(a) = &mut self.access {
-                    a.title = t.clone();
+                    a.set_title(t.clone());
                 }
                 set_title(&x.xl, x.dpy, x.win, &x.atoms, t);
             }
@@ -1167,8 +1215,8 @@ impl runner::Host for XHost {
         let x = &self.x;
         // SAFETY: the module contract.
         unsafe {
-            if ui.cursor != self.cursor {
-                self.cursor = ui.cursor;
+            if ui.effective_cursor() != self.cursor {
+                self.cursor = ui.effective_cursor();
                 if self.edge.is_none() {
                     (x.xl.XDefineCursor)(x.dpy, x.win, x.cursors[cursor_index(self.cursor)]);
                 }
@@ -1180,12 +1228,18 @@ impl runner::Host for XHost {
         let x = &mut self.x;
         // SAFETY: the module contract.
         unsafe {
-            if self.ime_on != ui.ime_on() {
-                self.ime_on = ui.ime_on();
-                x.xim.focus(&x.xl, self.ime_on && self.focused, !self.ime_on);
+            let next_target = ui.ime_target();
+            if self.ime_target != next_target {
+                let had = self.ime_target.is_some();
+                self.ime_target = next_target;
+                let has = next_target.is_some();
+                if had && has {
+                    x.xim.focus(&x.xl, false, true);
+                }
+                x.xim.focus(&x.xl, has && self.focused, !has);
             }
             // Candidates under the caret: the spot is the line's bottom.
-            if let Some((cx, cy, h)) = ui.io.ime_at.filter(|_| self.ime_on) {
+            if let Some((cx, cy, h)) = ui.io.ime_at.filter(|_| self.ime_target.is_some()) {
                 x.xim.set_spot(&x.xl, cx, cy + h);
             }
         }
@@ -1315,6 +1369,7 @@ fn host_loop(
         let mut app = make(&mut ui);
         let randr = x11_dl::xrandr::Xrandr::open().ok();
         let is_overlay = overlay.is_some();
+        let x_hidden = x.wm_states().2;
         let mut host = XHost {
             x,
             be,
@@ -1324,7 +1379,7 @@ fn host_loop(
             pending,
             size: (cw, ch),
             cursor: Cursor::Arrow,
-            ime_on: false,
+            ime_target: None,
             focused: false,
             pressed_in_client: false,
             caption: CaptionPress::default(),
@@ -1336,6 +1391,8 @@ fn host_loop(
             placed_at: None,
             access: access.map(|title| super::linux::access(wake.clone(), title)),
             overlay,
+            mapped: true,
+            hidden: x_hidden,
         };
         runner::start(&mut host, &mut ui, app.as_mut());
         if !is_overlay {

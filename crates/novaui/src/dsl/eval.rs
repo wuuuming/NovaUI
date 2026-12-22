@@ -155,6 +155,7 @@ fn tween_mirror(k: f32) -> f32 {
 #[derive(Default)]
 pub(super) struct CompileDeps {
     pub(super) decl_slots: Vec<u32>,
+    pub(super) bind_ids: Vec<BindId>,
     pub(super) binds: Vec<String>,
     pub(super) window: bool,
     pub(super) tween: bool,
@@ -165,12 +166,15 @@ impl CompileDeps {
     pub(super) fn finish(&mut self) {
         self.decl_slots.sort_unstable();
         self.decl_slots.dedup();
+        self.bind_ids.sort_unstable_by_key(|b| b.0);
+        self.bind_ids.dedup();
         self.binds.sort();
         self.binds.dedup();
     }
 
     pub(super) fn merge(&mut self, other: Self) {
         self.decl_slots.extend(other.decl_slots);
+        self.bind_ids.extend(other.bind_ids);
         self.binds.extend(other.binds);
         self.window |= other.window;
         self.tween |= other.tween;
@@ -211,7 +215,7 @@ enum OpCode {
 pub(super) struct CompiledEx {
     ops: Box<[OpCode]>,
     consts: Box<[Val]>,
-    binds: Box<[String]>,
+    binds: Box<[BindId]>,
     /// Fallback table for declarations that reference a name declared at or after themselves:
     /// `(decl_name, fallback_const_idx)`.
     let_names: Box<[(String, u32)]>,
@@ -234,7 +238,7 @@ pub(super) struct EvalCtx<'a> {
     pub(super) sheet: &'a Sheet,
     pub(super) decl_vals: &'a [Val],
     pub(super) lets: &'a HashMap<String, Val>,
-    pub(super) values: &'a HashMap<String, Val>,
+    pub(super) bind_vals: &'a [Option<Val>],
     pub(super) tweens: &'a mut HashMap<(u64, u32), Tween>,
     pub(super) win: Win,
     pub(super) now: f64,
@@ -263,29 +267,32 @@ fn collect_static_binds(v: &Val, out: &mut Vec<String>) {
     }
 }
 
-struct Compiler<'a> {
+struct Compiler<'a, 'b> {
     sheet: &'a Sheet,
     visible_decls: &'a HashMap<String, u32>,
     all_decls: Option<&'a HashMap<String, u32>>,
+    intern: &'b mut dyn FnMut(&str) -> BindId,
     ops: Vec<OpCode>,
     consts: Vec<Val>,
-    binds: Vec<String>,
+    binds: Vec<BindId>,
     let_names: Vec<(String, u32)>,
     arg_regs: Vec<u32>,
     num_regs: u32,
     deps: CompileDeps,
 }
 
-impl<'a> Compiler<'a> {
+impl<'a, 'b> Compiler<'a, 'b> {
     fn new(
         sheet: &'a Sheet,
         visible_decls: &'a HashMap<String, u32>,
         all_decls: Option<&'a HashMap<String, u32>>,
+        intern: &'b mut dyn FnMut(&str) -> BindId,
     ) -> Self {
         Compiler {
             sheet,
             visible_decls,
             all_decls,
+            intern,
             ops: Vec::new(),
             consts: Vec::new(),
             binds: Vec::new(),
@@ -320,11 +327,13 @@ impl<'a> Compiler<'a> {
     }
 
     fn intern_bind(&mut self, b: &str) -> u32 {
-        if let Some(i) = self.binds.iter().position(|x| x == b) {
+        let bid = (self.intern)(b);
+        if let Some(i) = self.binds.iter().position(|&x| x == bid) {
             return i as u32;
         }
         let idx = self.binds.len() as u32;
-        self.binds.push(b.to_string());
+        self.binds.push(bid);
+        self.deps.bind_ids.push(bid);
         self.deps.binds.push(b.to_string());
         idx
     }
@@ -473,8 +482,9 @@ impl CompiledEx {
         visible_decls: &HashMap<String, u32>,
         all_decls: Option<&HashMap<String, u32>>,
         e: &Ex,
+        intern: &mut dyn FnMut(&str) -> BindId,
     ) -> (Self, CompileDeps) {
-        let mut c = Compiler::new(sheet, visible_decls, all_decls);
+        let mut c = Compiler::new(sheet, visible_decls, all_decls, intern);
         c.compile_into(e, 0);
         c.finish()
     }
@@ -517,8 +527,9 @@ impl CompiledEx {
                         ctx.lets.get(name).cloned().unwrap_or_else(|| self.consts[fb as usize].clone());
                 }
                 OpCode::Bind { dst, idx } => {
-                    let name = &self.binds[idx as usize];
-                    regs[dst as usize] = ctx.values.get(name).cloned().unwrap_or(Val::Num(0.0));
+                    let bid = self.binds[idx as usize];
+                    regs[dst as usize] =
+                        ctx.bind_vals.get(bid.0 as usize).and_then(Clone::clone).unwrap_or(Val::Num(0.0));
                 }
                 OpCode::Not { dst, src } => {
                     regs[dst as usize] = Val::Bool(!truth(&regs[src as usize]));
@@ -584,7 +595,7 @@ impl CompiledEx {
                     let t = ctx.tweens.entry(key).or_insert(Tween {
                         across: across.unwrap_or(false),
                         from: target,
-                        t0: now - 10.0,
+                        t0: f64::NEG_INFINITY,
                         out: target,
                         running: false,
                         goal: target,
@@ -592,20 +603,39 @@ impl CompiledEx {
                     });
                     if across.is_some_and(|a| a != t.across) {
                         t.across = across.unwrap();
-                        let back = if t.running { tween_mirror(t.k) } else { 0.0 };
-                        t.from = if t.running { t.goal } else { t.out };
+                        let still_running = if t.running && dur > 0.0 {
+                            let cur_k = ((now - t.t0) / dur) as f32;
+                            if cur_k.is_finite() && cur_k < 1.0 {
+                                t.k = cur_k;
+                                true
+                            } else {
+                                t.running = false;
+                                t.out = t.goal;
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        let back = if still_running { tween_mirror(t.k) } else { 0.0 };
+                        t.from = if still_running { t.goal } else { t.out };
                         t.t0 = now - f64::from(back) * dur;
                         t.running = true;
                     }
-                    let k = if dur > 0.0 { ((now - t.t0) / dur) as f32 } else { 1.0 };
-                    t.goal = target;
-                    t.k = k.min(1.0);
-                    if !k.is_finite() || k >= 1.0 {
-                        t.running = false;
-                        t.out = target;
+                    if t.running {
+                        let k = if dur > 0.0 { ((now - t.t0) / dur) as f32 } else { 1.0 };
+                        t.goal = target;
+                        t.k = k.min(1.0);
+                        if !k.is_finite() || k >= 1.0 {
+                            t.running = false;
+                            t.out = target;
+                        } else {
+                            t.out = t.from + (target - t.from) * smootherstep(k);
+                            ctx.tweening = true;
+                        }
                     } else {
-                        t.out = t.from + (target - t.from) * smootherstep(k);
-                        ctx.tweening = true;
+                        t.goal = target;
+                        t.k = 1.0;
+                        t.out = target;
                     }
                     regs[dst as usize] = Val::Num(t.out);
                 }
@@ -617,10 +647,15 @@ impl CompiledEx {
 }
 
 impl CompiledVal {
-    pub(super) fn compile(sheet: &Sheet, visible_decls: &HashMap<String, u32>, v: &Val) -> (Self, CompileDeps) {
+    pub(super) fn compile(
+        sheet: &Sheet,
+        visible_decls: &HashMap<String, u32>,
+        v: &Val,
+        intern: &mut dyn FnMut(&str) -> BindId,
+    ) -> (Self, CompileDeps) {
         match v {
             Val::Expr(Expr(e)) => {
-                let (code, deps) = CompiledEx::compile(sheet, visible_decls, None, e);
+                let (code, deps) = CompiledEx::compile(sheet, visible_decls, None, e, intern);
                 (CompiledVal::Expr(code), deps)
             }
             Val::List(items) => {
@@ -629,12 +664,17 @@ impl CompiledVal {
                 for item in items {
                     match item {
                         Val::Expr(Expr(e)) => {
-                            let (code, d) = CompiledEx::compile(sheet, visible_decls, None, e);
+                            let (code, d) = CompiledEx::compile(sheet, visible_decls, None, e, intern);
                             deps.merge(d);
                             out.push(CompiledItem::Expr(code));
                         }
                         other => {
-                            collect_static_binds(other, &mut deps.binds);
+                            let mut names = Vec::new();
+                            collect_static_binds(other, &mut names);
+                            for b in names {
+                                deps.bind_ids.push(intern(&b));
+                                deps.binds.push(b);
+                            }
                             out.push(CompiledItem::Static(other.clone()));
                         }
                     }
@@ -644,7 +684,12 @@ impl CompiledVal {
             }
             other => {
                 let mut deps = CompileDeps::default();
-                collect_static_binds(other, &mut deps.binds);
+                let mut names = Vec::new();
+                collect_static_binds(other, &mut names);
+                for b in names {
+                    deps.bind_ids.push(intern(&b));
+                    deps.binds.push(b);
+                }
                 deps.finish();
                 (CompiledVal::Static(other.clone()), deps)
             }

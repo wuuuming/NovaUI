@@ -21,7 +21,7 @@ fn wrapped_text_is_invariant_under_subpixel_translation() {
         let line = doc.id("line");
         // The same physical wrapping threshold at each DPI.
         ui.tree.set_layout(line, |l| l.width = Len::Px(843.03314 / scale));
-        if let Content::Text(mut text) = ui.tree.el(line).content.clone() {
+        if let Content::Text(mut text) = (*ui.tree.el(line).content).clone() {
             text.size /= scale;
             text.line /= scale;
             ui.tree.set_content(line, Content::Text(text));

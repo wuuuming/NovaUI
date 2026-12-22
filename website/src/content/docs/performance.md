@@ -22,6 +22,19 @@ NovaPlayer as the workload.
   *offset group*: its descendants keep their positions relative to it, so moving it repositions
   one element and damages its old and new bounds.
 - **Clip-only changes reuse recordings**, and text is measured without placing glyphs.
+- **Hot/cold element layout and inline damage.** Frequently touched element fields sit inline in
+  `El` while rarely changed payloads (`Layout`, `Content`, `VisualExtra`, `Semantics`, `Action`)
+  are boxed off-line. Damage rectangles are stored inline with no per-frame heap allocation, and
+  hit testing traverses an SoA 4-ary BVH (`BvhLevel`).
+- **Lookup-free binding updates.** Hot `.nui` bindings can cache a `BindId` via
+  `doc.bind_handle("name")` and write with `doc.set_id(ui, handle, value)` instead of hashing
+  strings each frame.
+- **Low-overhead rendering pipelines.** Primitives encode into GPU instances and batches in a
+  single pass (`batch::encode`). `SlugAtlas` allocates lazily on first large outline. D3D11 elides
+  redundant binds with `StateCache`, updates uniforms through a dynamic constant buffer, and
+  batches backdrop blur passes. Vulkan runs up to two frames in flight with a 16 MiB slab
+  sub-allocator, batched pipeline barriers, and persistent cached descriptor sets. The software
+  renderer reuses a persistent `BandPool` across frames.
 - **Paced delivery.** Task results arrive within half a refresh per turn, so a burst of
   results (a 20 000-row tag fill) cannot make a long turn.
 

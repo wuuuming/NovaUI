@@ -57,7 +57,7 @@ impl Default for SlugAtlas {
 impl SlugAtlas {
     pub fn new() -> Self {
         Self {
-            data: vec![[0.0; 4]; SLUG_CAP],
+            data: Vec::new(),
             cursor: 0,
             dirty: None,
             reset: false,
@@ -82,6 +82,10 @@ impl SlugAtlas {
     }
 
     pub fn reupload_all(&mut self) {
+        if self.cursor == 0 {
+            self.dirty = None;
+            return;
+        }
         let rows = self.cursor.div_ceil(SLUG_TEX_W as usize).clamp(1, SLUG_TEX_H as usize) as i32;
         self.dirty = Some((0, rows));
     }
@@ -238,6 +242,9 @@ impl SlugAtlas {
             .checked_add(n_curves.checked_mul(2)?)?;
         if total > SLUG_CAP {
             return None;
+        }
+        if self.data.is_empty() {
+            self.data.resize(SLUG_CAP, [0.0; 4]);
         }
         if self.cursor + total > SLUG_CAP {
             self.clear();

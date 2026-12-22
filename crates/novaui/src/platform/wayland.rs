@@ -178,8 +178,8 @@ impl Drop for Keys {
     }
 }
 
-/// An xdg_toplevel configure: the size the compositor chose (if any), maximized, fullscreen.
-type Configure = (Option<(i32, i32)>, bool, bool);
+/// An xdg_toplevel configure: (logical size if chosen, maximized, fullscreen, suspended).
+type Configure = (Option<(i32, i32)>, bool, bool, bool);
 
 #[derive(Clone, Copy)]
 enum TouchRaw {
@@ -189,6 +189,24 @@ enum TouchRaw {
     Cancel,
 }
 
+/// Key-repeat transitions queued while reading Wayland events.
+enum RepeatEv {
+    Set(u32),
+    Clear(u32),
+    ClearAll,
+}
+
+/// Pointer, button, and input events in protocol arrival order.
+enum WlEvent {
+    PointerEnter(u32, f64, f64),
+    PointerLeave,
+    PointerMotion(f64, f64),
+    LeftDown(f64, f64, u32),
+    LeftUp(f64, f64),
+    RightDown(f64, f64, u32),
+    Input(Input),
+}
+
 /// What the event handlers hand the loop.
 #[derive(Default)]
 struct Pending {
@@ -196,21 +214,14 @@ struct Pending {
     configure: Option<Configure>,
     configure_serial: Option<u32>,
     close: bool,
-    input: Vec<Input>,
+    events: Vec<WlEvent>,
+    input_scratch: Vec<Input>,
     touch: Vec<TouchRaw>,
-    touch_pos: [(i32, f64, f64); 4],
-    touch_pos_len: u8,
-    /// Logical pointer position.
+    touch_pos: Vec<(i32, f64, f64)>,
+    /// Latest logical pointer position (for button/axis events that omit coordinates).
     pointer: Option<(f64, f64)>,
-    /// Pressed with the left button at (logical) — the loop decides move/resize/client.
-    left_down: Option<(f64, f64, u32)>,
-    left_up: Option<(f64, f64)>,
-    /// Pressed with the right button at (logical): on the caption, the window menu.
-    right_down: Option<(f64, f64, u32)>,
-    pointer_enter_serial: Option<u32>,
-    pointer_left: bool,
-    /// Key down (evdev code) for repeat; None = released.
-    repeat: Option<Option<u32>>,
+    /// Key-repeat transitions queued in event order.
+    repeat: Vec<RepeatEv>,
     /// Fractional scale, 120ths.
     frac: Option<u32>,
     /// A layer surface's configure: its serial and the size the compositor gives (0: ours).
@@ -220,31 +231,33 @@ struct Pending {
 }
 
 impl Pending {
+    fn push_input(&mut self, i: Input) {
+        self.events.push(WlEvent::Input(i));
+    }
+
+    fn push_inputs(&mut self, f: impl FnOnce(&mut Vec<Input>)) {
+        let mut tmp = std::mem::take(&mut self.input_scratch);
+        tmp.clear();
+        f(&mut tmp);
+        self.events.extend(tmp.drain(..).map(WlEvent::Input));
+        self.input_scratch = tmp;
+    }
+
     fn set_touch_pos(&mut self, id: i32, lx: f64, ly: f64) {
-        let len = self.touch_pos_len as usize;
-        for slot in &mut self.touch_pos[..len] {
-            if slot.0 == id {
-                *slot = (id, lx, ly);
-                return;
-            }
-        }
-        if len < self.touch_pos.len() {
-            self.touch_pos[len] = (id, lx, ly);
-            self.touch_pos_len += 1;
+        if let Some(slot) = self.touch_pos.iter_mut().find(|slot| slot.0 == id) {
+            *slot = (id, lx, ly);
+        } else {
+            self.touch_pos.push((id, lx, ly));
         }
     }
 
     fn take_touch_pos(&mut self, id: i32) -> (f64, f64) {
-        let len = self.touch_pos_len as usize;
-        for i in 0..len {
-            if self.touch_pos[i].0 == id {
-                let (_, lx, ly) = self.touch_pos[i];
-                self.touch_pos[i] = self.touch_pos[len - 1];
-                self.touch_pos_len -= 1;
-                return (lx, ly);
-            }
+        if let Some(i) = self.touch_pos.iter().position(|slot| slot.0 == id) {
+            let (_, lx, ly) = self.touch_pos.swap_remove(i);
+            (lx, ly)
+        } else {
+            (0.0, 0.0)
         }
-        (0.0, 0.0)
     }
 }
 
@@ -256,6 +269,7 @@ struct TextIn {
     /// Sent: enabled, and at which cursor rectangle (logical). An `enter` clears both: the
     /// compositor ignores what came before it, so the state is sent again.
     enabled: bool,
+    target: Option<crate::Id>,
     rect: Option<(i32, i32, i32, i32)>,
     /// Double-buffered until `done`: the preedit with its caret (chars), the committed text.
     preedit: Option<(String, usize)>,
@@ -395,7 +409,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         let wl_registry::Event::Global { name, interface, version } = e else { return };
         match interface.as_str() {
             "wl_compositor" => s.compositor = Some(r.bind(name, version.min(5), qh, ())),
-            "xdg_wm_base" => s.wm = Some(r.bind(name, version.min(4), qh, ())),
+            "xdg_wm_base" => s.wm = Some(r.bind(name, version.min(6), qh, ())),
             "wl_shm" => s.shm = Some(r.bind(name, 1, qh, ())),
             "wl_seat" => s.seat = Some(r.bind(name, version.min(7), qh, ())),
             "zxdg_decoration_manager_v1" => s.deco = Some(r.bind(name, 1, qh, ())),
@@ -536,7 +550,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                     states.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
                 let has = |v: xdg_toplevel::State| st.contains(&(v as u32));
                 let size = (width > 0 && height > 0).then_some((width, height));
-                s.p.configure = Some((size, has(xdg_toplevel::State::Maximized), has(xdg_toplevel::State::Fullscreen)));
+                s.p.configure = Some((
+                    size,
+                    has(xdg_toplevel::State::Maximized),
+                    has(xdg_toplevel::State::Fullscreen),
+                    has(xdg_toplevel::State::Suspended),
+                ));
             }
             xdg_toplevel::Event::Close => s.p.close = true,
             _ => {}
@@ -593,7 +612,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
                 s.p.touch.push(TouchRaw::Up { id, lx, ly, time });
             }
             wl_touch::Event::Cancel => {
-                s.p.touch_pos_len = 0;
+                s.p.touch_pos.clear();
                 s.p.touch.push(TouchRaw::Cancel);
             }
             _ => {}
@@ -612,41 +631,46 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     ) {
         match e {
             wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
-                s.p.pointer_enter_serial = Some(serial);
                 s.p.pointer = Some((surface_x, surface_y));
+                s.p.events.push(WlEvent::PointerEnter(serial, surface_x, surface_y));
             }
-            wl_pointer::Event::Leave { .. } => s.p.pointer_left = true,
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } => s.p.pointer = Some((surface_x, surface_y)),
+            wl_pointer::Event::Leave { .. } => s.p.events.push(WlEvent::PointerLeave),
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                s.p.pointer = Some((surface_x, surface_y));
+                s.p.events.push(WlEvent::PointerMotion(surface_x, surface_y));
+            }
             wl_pointer::Event::Button { serial, button, state, .. } => {
                 s.serial = serial;
                 let down = state == WEnum::Value(wl_pointer::ButtonState::Pressed);
                 let (x, y) = s.p.pointer.unwrap_or_default();
                 match button {
-                    BTN_LEFT if down => s.p.left_down = Some((x, y, serial)),
-                    BTN_LEFT => s.p.left_up = Some((x, y)),
+                    BTN_LEFT if down => s.p.events.push(WlEvent::LeftDown(x, y, serial)),
+                    BTN_LEFT => s.p.events.push(WlEvent::LeftUp(x, y)),
                     BTN_RIGHT | BTN_MIDDLE => {
                         let b = if button == BTN_RIGHT { MouseButton::Right } else { MouseButton::Middle };
-                        if b == MouseButton::Right && down {
-                            s.p.right_down = Some((x, y, serial));
-                        }
                         // Logical → physical is the loop's; stash with a marker.
                         if down {
-                            s.p.input.push(Input::Mods(s.keys.as_ref().map_or_else(Mods::default, Keys::mods)));
+                            s.p.push_input(Input::Mods(s.keys.as_ref().map_or_else(Mods::default, Keys::mods)));
                         }
-                        s.p.input.push(if down {
+                        s.p.push_input(if down {
                             Input::Down(x as i32, y as i32, b)
                         } else {
                             Input::Up(x as i32, y as i32, b)
                         });
+                        if b == MouseButton::Right && down {
+                            s.p.events.push(WlEvent::RightDown(x, y, serial));
+                        }
                     }
-                    BTN_SIDE if down => s.p.input.push(Input::Key(crate::input::key::BROWSER_BACK, Mods::default())),
+                    BTN_SIDE if down => {
+                        s.p.push_input(Input::Key(crate::input::key::BROWSER_BACK, Mods::default()));
+                    }
                     _ => {}
                 }
             }
             wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } => {
                 let (x, y) = s.p.pointer.unwrap_or_default();
                 // 10 logical units per wheel notch on most compositors.
-                s.p.input.push(Input::Wheel(x as i32, y as i32, (-value / 10.0) as f32));
+                s.p.push_input(Input::Wheel(x as i32, y as i32, (-value / 10.0) as f32));
             }
             _ => {}
         }
@@ -671,11 +695,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::Enter { serial, .. } => {
                 s.serial = serial;
-                s.p.input.push(Input::Focus(true));
+                s.p.push_input(Input::Focus(true));
             }
             wl_keyboard::Event::Leave { .. } => {
-                s.p.repeat = Some(None);
-                s.p.input.push(Input::Focus(false));
+                s.p.repeat.push(RepeatEv::ClearAll);
+                s.p.push_input(Input::Focus(false));
             }
             wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                 if let Some(k) = s.keys.as_ref().filter(|k| !k.state.is_null()) {
@@ -689,10 +713,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 s.serial = serial;
                 let Some(k) = s.keys.as_ref() else { return };
                 if state == WEnum::Value(wl_keyboard::KeyState::Pressed) {
-                    key_input(k, key, &mut s.p.input);
-                    s.p.repeat = Some(k.repeats(key).then_some(key));
+                    s.p.push_inputs(|out| key_input(k, key, out));
+                    if k.repeats(key) {
+                        s.p.repeat.push(RepeatEv::Set(key));
+                    } else {
+                        s.p.repeat.push(RepeatEv::ClearAll);
+                    }
                 } else {
-                    s.p.repeat = Some(None);
+                    s.p.repeat.push(RepeatEv::Clear(key));
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
@@ -727,7 +755,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
                 ti.forget_sent();
                 ti.preedit = None;
                 ti.commit = None;
-                ti.shown.set(String::new(), 0, &mut |i| s.p.input.push(i));
+                ti.shown.set(String::new(), 0, &mut |i| s.p.push_input(i));
             }
             E::PreeditString { text, cursor_begin, .. } => {
                 let t = text.unwrap_or_default();
@@ -736,7 +764,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
             }
             E::CommitString { text } => ti.commit = text,
             // No surrounding text is sent, so there is none to delete.
-            E::Done { .. } => ti.done(&mut s.p.input),
+            E::Done { .. } => s.p.push_inputs(|out| ti.done(out)),
             _ => {}
         }
     }
@@ -930,6 +958,21 @@ delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
+
+impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        e: wl_buffer::Event,
+        busy: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = e {
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 delegate_noop!(State: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(State: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 delegate_noop!(State: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
@@ -1170,34 +1213,212 @@ fn kde_shadow(st: &State, qh: &QueueHandle<State>, win: &mut Win) {
         sh.set_left_offset(lg(pads[3]));
         sh.commit();
     }
+    for buf in bufs.into_iter().flatten() {
+        buf.destroy();
+    }
     win.shadow = Some(sh);
     win.shadow_scale = win.scale120;
 }
 
-/// Each committed buffer owns its storage; the server may finish reading it after commit.
+/// Persistent mmap-backed `wl_shm_pool` buffer tracked via `wl_buffer.release`.
+struct ShmSlot {
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+    ptr: *mut u8,
+    len: usize,
+    w: i32,
+    h: i32,
+    /// True after `wl_surface.commit` until the compositor sends `wl_buffer.release`.
+    busy: Arc<AtomicBool>,
+    /// Damage not yet copied into this slot; `None` means a full copy is required.
+    pending: Option<crate::geom::Damage>,
+}
+
+impl ShmSlot {
+    fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<State>, w: i32, h: i32) -> Option<Self> {
+        let len = (w.max(1) as usize).checked_mul(h.max(1) as usize)?.checked_mul(4)?;
+        let pool_len = i32::try_from(len).ok()?;
+        let name = c"novaui-shm";
+        // SAFETY: `name` is a NUL-terminated literal.
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: the descriptor `memfd_create` just opened, owned once from here.
+        let fd = unsafe {
+            use std::os::fd::FromRawFd;
+            OwnedFd::from_raw_fd(fd)
+        };
+        // SAFETY: `fd` is our open memfd; `ftruncate` sizes it to `len` bytes.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
+            return None;
+        }
+        // SAFETY: maps `len` bytes of our freshly sized memfd read/write shared.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let busy = Arc::new(AtomicBool::new(false));
+        let pool = shm.create_pool(fd.as_fd(), pool_len, qh, ());
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, qh, busy.clone());
+        Some(ShmSlot { pool, buffer, ptr: ptr.cast::<u8>(), len, w, h, busy, pending: None })
+    }
+}
+
+impl Drop for ShmSlot {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `self.ptr` was mapped for `self.len` bytes in `ShmSlot::new` and is
+            // unmapped once here.
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+        }
+    }
+}
+
+/// Double-buffered persistent `wl_shm_pool` presenter copying only accumulated dirty rectangles
+/// per buffer once `wl_buffer.release` marks the slot free.
 pub(crate) struct Presenter {
     shm: wl_shm::WlShm,
     surface: wl_surface::WlSurface,
     qh: QueueHandle<State>,
+    slots: [Option<ShmSlot>; 2],
+    next: usize,
+    copy_rects: Vec<crate::geom::Rect>,
 }
 
 impl Presenter {
-    pub(crate) fn present(&self, canvas: &crate::render::software::Surface, damage: &[crate::geom::Rect]) {
-        // SAFETY: the canvas owns these initialized u32 pixels (premultiplied ARGB8888) and
-        // shm_buffer copies their bytes before this borrow ends.
-        let bytes = unsafe { std::slice::from_raw_parts(canvas.px.as_ptr().cast(), canvas.px.len() * 4) };
-        if let Some(buffer) = shm_buffer(&self.shm, &self.qh, canvas.w, canvas.h, bytes) {
-            self.surface.attach(Some(&buffer), 0, 0);
-            if self.surface.version() >= 4 {
-                for r in damage {
-                    self.surface.damage_buffer(r.x, r.y, r.w, r.h);
-                }
-            } else {
-                self.surface.damage(0, 0, i32::MAX, i32::MAX);
-            }
-            self.surface.commit();
-            buffer.destroy();
+    fn new(shm: wl_shm::WlShm, surface: wl_surface::WlSurface, qh: QueueHandle<State>) -> Self {
+        Presenter { shm, surface, qh, slots: [None, None], next: 0, copy_rects: Vec::new() }
+    }
+
+    pub(crate) fn present(&mut self, canvas: &crate::render::software::Surface, damage: &[crate::geom::Rect]) {
+        let (w, h) = (canvas.w, canvas.h);
+        if w <= 0 || h <= 0 {
+            return;
         }
+        let stride = (w as usize).saturating_mul(4);
+        let full_bytes = stride.saturating_mul(h as usize);
+        if canvas.px.len().saturating_mul(4) < full_bytes {
+            return;
+        }
+        let full = crate::geom::Rect::new(0, 0, w, h);
+
+        // Accumulate incoming damage onto every matching-size slot.
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.w == w && slot.h == h {
+                if let Some(d) = slot.pending.as_mut() {
+                    for r in damage {
+                        d.add(*r);
+                    }
+                }
+            }
+        }
+
+        let order = [self.next, 1 - self.next];
+        let is_free = |s: &ShmSlot| !s.busy.load(std::sync::atomic::Ordering::Acquire);
+        let chosen = order
+            .into_iter()
+            .find(|&i| self.slots[i].as_ref().is_some_and(|s| s.w == w && s.h == h && is_free(s)))
+            .or_else(|| order.into_iter().find(|&i| self.slots[i].as_ref().is_none_or(is_free)));
+
+        let Some(idx) = chosen else {
+            // Both persistent slots are still held by the compositor: fall back to a one-shot
+            // buffer so we never overwrite an in-use mapping.
+            // SAFETY: `canvas.px` holds at least `full_bytes` initialized bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(canvas.px.as_ptr().cast::<u8>(), full_bytes) };
+            if let Some(buffer) = shm_buffer(&self.shm, &self.qh, w, h, bytes) {
+                self.surface.attach(Some(&buffer), 0, 0);
+                if self.surface.version() >= 4 {
+                    for r in damage {
+                        let r = r.intersect(&full);
+                        if !r.is_empty() {
+                            self.surface.damage_buffer(r.x, r.y, r.w, r.h);
+                        }
+                    }
+                } else {
+                    self.surface.damage(0, 0, i32::MAX, i32::MAX);
+                }
+                self.surface.commit();
+                buffer.destroy();
+            }
+            return;
+        };
+
+        if self.slots[idx].as_ref().is_none_or(|s| s.w != w || s.h != h) {
+            self.slots[idx] = ShmSlot::new(&self.shm, &self.qh, w, h);
+        }
+        let Some(slot) = self.slots[idx].as_mut() else { return };
+        self.next = 1 - idx;
+
+        self.copy_rects.clear();
+        let copy_full = match slot.pending.as_mut() {
+            None => {
+                slot.pending = Some(crate::geom::Damage::default());
+                true
+            }
+            Some(d) => {
+                for &r in d.as_slice() {
+                    let r = r.intersect(&full);
+                    if !r.is_empty() {
+                        self.copy_rects.push(r);
+                    }
+                }
+                d.clear();
+                false
+            }
+        };
+
+        let src_ptr = canvas.px.as_ptr().cast::<u8>();
+        if copy_full {
+            // SAFETY: `canvas.px` holds at least `full_bytes` initialized bytes, `slot.len >=
+            // full_bytes`, and `!slot.busy` ensures the compositor is not reading this slot.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_ptr, slot.ptr, full_bytes);
+            }
+        } else {
+            for r in &self.copy_rects {
+                let row_bytes = (r.w as usize) * 4;
+                for y in r.y..r.b() {
+                    let off = (y as usize) * stride + (r.x as usize) * 4;
+                    // SAFETY: `r` is clipped to `full`, so each row slice lies strictly inside
+                    // both `canvas.px` and `slot.ptr[..slot.len]`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src_ptr.add(off), slot.ptr.add(off), row_bytes);
+                    }
+                }
+            }
+        }
+
+        slot.busy.store(true, std::sync::atomic::Ordering::Release);
+        self.surface.attach(Some(&slot.buffer), 0, 0);
+        if self.surface.version() >= 4 {
+            if copy_full {
+                self.surface.damage_buffer(0, 0, w, h);
+            } else {
+                for r in damage {
+                    let r = r.intersect(&full);
+                    if !r.is_empty() {
+                        self.surface.damage_buffer(r.x, r.y, r.w, r.h);
+                    }
+                }
+            }
+        } else {
+            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
+        self.surface.commit();
     }
 }
 
@@ -1219,7 +1440,7 @@ fn make_backend(
         }
     }
     let mut sw = crate::render::software::Software::new(w, h);
-    sw.wayland = Some(Presenter { shm: st.shm.clone()?, surface: win.surface.clone(), qh: qh.clone() });
+    sw.wayland = Some(Presenter::new(st.shm.clone()?, win.surface.clone(), qh.clone()));
     eprintln!("novaui: Wayland software (wl_shm)");
     Some(Box::new(sw))
 }
@@ -1258,6 +1479,8 @@ struct WlHost {
     access: Option<crate::access::Bridge>,
     /// The window is an overlay (a layer surface): where it stands and its drag.
     overlay: Option<Layered>,
+    /// Compositor marked the toplevel `xdg_toplevel::State::Suspended`.
+    suspended: bool,
 }
 
 /// An overlay's place as a layer surface's margins (logical), and the host's own move of it.
@@ -1326,6 +1549,10 @@ impl runner::Host for WlHost {
         self.t0.elapsed().as_secs_f64()
     }
 
+    fn visible(&self) -> bool {
+        !self.suspended
+    }
+
     fn events(&mut self, ui: &mut Ui, app: &mut dyn App, pacer: &mut Pacer) {
         let hz = self.st.refresh_hz();
         if (runner::Pacer::period_of(hz) - pacer.period).abs() > 1e-6 {
@@ -1349,7 +1576,7 @@ impl runner::Host for WlHost {
             let sc = self.st.outputs_on().map(|o| o.scale).max().unwrap_or(1).max(1) as u32 * 120;
             resized |= self.win.set_scale120(sc);
         }
-        if let Some((size, m, f)) = self.st.p.configure.take() {
+        if let Some((size, m, f, susp)) = self.st.p.configure.take() {
             if let Some((w, h)) = size {
                 if (w, h) != (self.win.lw, self.win.lh) {
                     (self.win.lw, self.win.lh) = (w, h);
@@ -1358,6 +1585,7 @@ impl runner::Host for WlHost {
             }
             super::set_maximized(ui, m);
             ui.window.fullscreen = f;
+            self.suspended = susp;
             // The size it has when neither maximized nor fullscreen, kept (`Window::bounds`).
             if self.overlay.is_none() {
                 let was = ui.window.bounds;
@@ -1397,75 +1625,7 @@ impl runner::Host for WlHost {
             ui.window.req.close = true;
         }
 
-        // Pointer.
-        if let Some(sr) = self.st.p.pointer_enter_serial.take() {
-            self.enter_serial = sr;
-            self.cursors.shown = None;
-        }
-        if std::mem::take(&mut self.st.p.pointer_left) {
-            self.edge = None;
-            ui.input(Input::Leave);
-        }
-        let mut pointer_moved = None;
-        if let Some((lx, ly)) = self.st.p.pointer {
-            let (x, y) = (phys(lx), phys(ly));
-            if ui.pointer != Some((x, y)) {
-                pointer_moved = Some((x, y));
-            }
-        }
-        if let Some((x, y)) = pointer_moved {
-            let e = if self.pressed_in_client { None } else { border_dir(ui, x, y) };
-            self.edge = e;
-            if self.overlay.as_ref().is_some_and(|o| o.drag.is_some()) {
-                if let Some((lx, ly)) = self.st.p.pointer {
-                    self.drag_overlay(ui, lx, ly);
-                }
-            } else if let Some((px, py)) = self.caption.moved(x, y) {
-                // A caption press that left the slop is a move: the app's press ends here, and
-                // the compositor takes the pointer (an overlay's host moves it).
-                pointer_taken(ui, &mut self.pressed_in_client, (px, py), MouseButton::Left);
-                if let Some(o) = &mut self.overlay {
-                    o.drag = Some((px as f64 / s as f64, py as f64 / s as f64));
-                } else if let (Some(top), Some(seat)) = (self.win.top(), self.st.seat.as_ref()) {
-                    top._move(seat, self.caption_serial);
-                }
-            } else {
-                ui.input(Input::Move(x, y));
-            }
-        }
-        if let Some((lx, ly, serial)) = self.st.p.left_down.take() {
-            let (x, y) = (phys(lx), phys(ly));
-            let hit = app.nc_hit(ui, x, y);
-            let mut taken = false;
-            if hit != NcHit::ClientControl {
-                if let (Some(d), Some(seat), Some(top)) = (border_dir(ui, x, y), self.st.seat.as_ref(), self.win.top())
-                {
-                    top.resize(seat, serial, resize_edge(d));
-                    taken = true;
-                }
-            }
-            // A press on the caption is the app's first (`CaptionPress`).
-            if !taken && hit == NcHit::Caption {
-                self.caption.press(x, y, &mut ui.window);
-                self.caption_serial = serial;
-            }
-            if !taken {
-                self.pressed_in_client = true;
-                ui.input(Input::Mods(self.st.keys.as_ref().map_or_else(Mods::default, Keys::mods)));
-                ui.input(Input::Down(x, y, MouseButton::Left));
-            }
-        }
-        if let Some((lx, ly)) = self.st.p.left_up.take() {
-            self.caption.release();
-            if let Some(o) = &mut self.overlay {
-                o.drag = None;
-            }
-            if self.pressed_in_client {
-                self.pressed_in_client = false;
-                ui.input(Input::Up(phys(lx), phys(ly), MouseButton::Left));
-            }
-        }
-        // The touches (`wl_touch`), in order: their places in physical pixels, their times on the
+        // Touches (`wl_touch`), in order: their places in physical pixels, their times on the
         // host's clock.
         let touches = std::mem::take(&mut self.st.p.touch);
         for touch in touches {
@@ -1552,32 +1712,124 @@ impl runner::Host for WlHost {
                 }
             }
         }
-        for i in std::mem::take(&mut self.st.p.input) {
-            // Pointer inputs carry logical coordinates from the handlers.
-            ui.input(match i {
-                Input::Down(x, y, b) => Input::Down(phys(x as f64), phys(y as f64), b),
-                Input::Up(x, y, b) => Input::Up(phys(x as f64), phys(y as f64), b),
-                Input::Wheel(x, y, d) => Input::Wheel(phys(x as f64), phys(y as f64), d),
-                other => other,
-            });
-        }
-        // A right press on the caption opens the compositor's window menu, which takes the
-        // pointer: the app's press ends here.
-        if let Some((lx, ly, serial)) = self.st.p.right_down.take() {
-            let (x, y) = (phys(lx), phys(ly));
-            if let (NcHit::Caption, Some(seat), Some(top)) =
-                (app.nc_hit(ui, x, y), self.st.seat.as_ref(), self.win.top())
-            {
-                ui.input(Input::Up(x, y, MouseButton::Right));
-                top.show_window_menu(seat, serial, lx as i32, ly as i32);
+        // Pointer, button, keyboard, and IME events drained in arrival order.
+        for ev in std::mem::take(&mut self.st.p.events) {
+            match ev {
+                WlEvent::PointerEnter(sr, lx, ly) => {
+                    self.enter_serial = sr;
+                    self.cursors.shown = None;
+                    let (x, y) = (phys(lx), phys(ly));
+                    if ui.pointer != Some((x, y)) {
+                        let e = if self.pressed_in_client { None } else { border_dir(ui, x, y) };
+                        self.edge = e;
+                        if self.overlay.as_ref().is_some_and(|o| o.drag.is_some()) {
+                            self.drag_overlay(ui, lx, ly);
+                        } else if let Some((px, py)) = self.caption.moved(x, y) {
+                            pointer_taken(ui, &mut self.pressed_in_client, (px, py), MouseButton::Left);
+                            if let Some(o) = &mut self.overlay {
+                                o.drag = Some((px as f64 / s as f64, py as f64 / s as f64));
+                            } else if let (Some(top), Some(seat)) = (self.win.top(), self.st.seat.as_ref()) {
+                                top._move(seat, self.caption_serial);
+                            }
+                        } else {
+                            ui.input(Input::Move(x, y));
+                        }
+                    }
+                }
+                WlEvent::PointerLeave => {
+                    self.edge = None;
+                    ui.input(Input::Leave);
+                }
+                WlEvent::PointerMotion(lx, ly) => {
+                    let (x, y) = (phys(lx), phys(ly));
+                    if ui.pointer != Some((x, y)) {
+                        let e = if self.pressed_in_client { None } else { border_dir(ui, x, y) };
+                        self.edge = e;
+                        if self.overlay.as_ref().is_some_and(|o| o.drag.is_some()) {
+                            self.drag_overlay(ui, lx, ly);
+                        } else if let Some((px, py)) = self.caption.moved(x, y) {
+                            // A caption press that left the slop is a move: the app's press ends here, and
+                            // the compositor takes the pointer (an overlay's host moves it).
+                            pointer_taken(ui, &mut self.pressed_in_client, (px, py), MouseButton::Left);
+                            if let Some(o) = &mut self.overlay {
+                                o.drag = Some((px as f64 / s as f64, py as f64 / s as f64));
+                            } else if let (Some(top), Some(seat)) = (self.win.top(), self.st.seat.as_ref()) {
+                                top._move(seat, self.caption_serial);
+                            }
+                        } else {
+                            ui.input(Input::Move(x, y));
+                        }
+                    }
+                }
+                WlEvent::LeftDown(lx, ly, serial) => {
+                    let (x, y) = (phys(lx), phys(ly));
+                    let hit = app.nc_hit(ui, x, y);
+                    let mut taken = false;
+                    if hit != NcHit::ClientControl {
+                        if let (Some(d), Some(seat), Some(top)) =
+                            (border_dir(ui, x, y), self.st.seat.as_ref(), self.win.top())
+                        {
+                            top.resize(seat, serial, resize_edge(d));
+                            taken = true;
+                        }
+                    }
+                    // A press on the caption is the app's first (`CaptionPress`).
+                    if !taken && hit == NcHit::Caption {
+                        self.caption.press(x, y, &mut ui.window);
+                        self.caption_serial = serial;
+                    }
+                    if !taken {
+                        self.pressed_in_client = true;
+                        ui.input(Input::Mods(self.st.keys.as_ref().map_or_else(Mods::default, Keys::mods)));
+                        ui.input(Input::Down(x, y, MouseButton::Left));
+                    }
+                }
+                WlEvent::LeftUp(lx, ly) => {
+                    self.caption.release();
+                    if let Some(o) = &mut self.overlay {
+                        o.drag = None;
+                    }
+                    if self.pressed_in_client {
+                        self.pressed_in_client = false;
+                        ui.input(Input::Up(phys(lx), phys(ly), MouseButton::Left));
+                    }
+                }
+                WlEvent::RightDown(lx, ly, serial) => {
+                    // A right press on the caption opens the compositor's window menu, which takes the
+                    // pointer: the app's press ends here.
+                    let (x, y) = (phys(lx), phys(ly));
+                    if let (NcHit::Caption, Some(seat), Some(top)) =
+                        (app.nc_hit(ui, x, y), self.st.seat.as_ref(), self.win.top())
+                    {
+                        ui.input(Input::Up(x, y, MouseButton::Right));
+                        top.show_window_menu(seat, serial, lx as i32, ly as i32);
+                    }
+                }
+                WlEvent::Input(i) => {
+                    // Pointer inputs carry logical coordinates from the handlers.
+                    ui.input(match i {
+                        Input::Down(x, y, b) => Input::Down(phys(x as f64), phys(y as f64), b),
+                        Input::Up(x, y, b) => Input::Up(phys(x as f64), phys(y as f64), b),
+                        Input::Wheel(x, y, d) => Input::Wheel(phys(x as f64), phys(y as f64), d),
+                        other => other,
+                    });
+                }
             }
         }
         // Key repeat (the client's job on Wayland).
-        if let Some(r) = self.st.p.repeat.take() {
-            self.repeat = r.and_then(|code| {
-                let k = self.st.keys.as_ref()?;
-                (k.rate > 0).then_some((code, ui.now + k.delay as f64 / 1000.0))
-            });
+        for r in std::mem::take(&mut self.st.p.repeat) {
+            match r {
+                RepeatEv::Set(code) => {
+                    self.repeat =
+                        self.st.keys.as_ref().filter(|k| k.rate > 0).map(|k| (code, ui.now + k.delay as f64 / 1000.0));
+                }
+                RepeatEv::Clear(code) => {
+                    if self.repeat.is_some_and(|(c, _)| c == code) {
+                        self.repeat = None;
+                    }
+                }
+                RepeatEv::ClearAll => self.repeat = None,
+            }
         }
         if let (Some((code, at)), Some(k)) = (self.repeat, self.st.keys.as_ref()) {
             if ui.now >= at {
@@ -1650,14 +1902,14 @@ impl runner::Host for WlHost {
         }
         if let Some(t) = req.title {
             if let Some(a) = &mut self.access {
-                a.title = t.clone();
+                a.set_title(t.clone());
             }
             top.set_title(t);
         }
     }
 
     fn cursor_and_ime(&mut self, ui: &Ui) {
-        self.cursor = ui.cursor;
+        self.cursor = ui.effective_cursor();
         if let Some(p) = self.st.pointer.as_ref() {
             let name = match self.edge {
                 Some(d) => edge_cursor(resize_edge(d)),
@@ -1668,13 +1920,20 @@ impl runner::Host for WlHost {
         // The input method is on while a text field has the focus, its candidates at the caret.
         if let Some(ti) = self.st.text_input.as_ref() {
             let t = &mut self.st.ti;
-            let want = t.entered && ui.ime_on();
+            let target = ui.ime_target().filter(|_| t.entered);
+            let want = target.is_some();
+            let switched = want && t.enabled && t.target != target;
             let s = self.win.scale().max(0.01);
             let rect = ui.io.ime_at.filter(|_| want).map(|(x, y, h)| {
                 let lg = |v: i32| (v as f32 / s).round() as i32;
                 (lg(x), lg(y), 1, lg(h).max(1))
             });
-            if want != t.enabled || rect != t.rect {
+            if want != t.enabled || switched || rect != t.rect {
+                if switched {
+                    ti.disable();
+                    ti.commit();
+                    t.enabled = false;
+                }
                 if want {
                     if !t.enabled {
                         // `enable` resets the text input's state: all of it follows.
@@ -1692,6 +1951,7 @@ impl runner::Host for WlHost {
                 }
                 ti.commit();
                 t.enabled = want;
+                t.target = target;
                 t.rect = rect;
             }
         }
@@ -1856,12 +2116,12 @@ pub(super) fn run(opts: &Options, make: &mut dyn FnMut(&mut Ui) -> Box<dyn App>)
     if let Some(f) = c.st.p.frac.take() {
         win.scale120 = f.max(120);
     }
-    let mut state = (false, false);
-    if let Some((size, m, f)) = c.st.p.configure.take() {
+    let mut state = (false, false, false);
+    if let Some((size, m, f, susp)) = c.st.p.configure.take() {
         if let Some((w, h)) = size {
             (win.lw, win.lh) = (w, h);
         }
-        state = (m, f);
+        state = (m, f, susp);
     }
     if let (Some(s), Role::Toplevel { xdg, .. }) = (c.st.p.configure_serial.take(), &win.role) {
         xdg.ack_configure(s);
@@ -1950,18 +2210,18 @@ pub(super) fn run_overlay<F: FnOnce(&mut Ui) -> Box<dyn App>>(opts: &OverlayOpti
         let _ = c.conn.flush();
         return Err(make);
     };
-    let opened = Opened { backend: opts.backend, access: None, state: (false, false), overlay: Some(placed) };
+    let opened = Opened { backend: opts.backend, access: None, state: (false, false, false), overlay: Some(placed) };
     host_loop(c, win, be, opened, make);
     Ok(())
 }
 
 /// What a window opened with besides its surface: its backend's kind, the title its
-/// accessibility tree is named by (none: no tree), its first maximized and fullscreen states,
-/// and an overlay's place.
+/// accessibility tree is named by (none: no tree), its first maximized, fullscreen, and suspended
+/// states, and an overlay's place.
 struct Opened {
     backend: super::BackendKind,
     access: Option<String>,
-    state: (bool, bool),
+    state: (bool, bool, bool),
     overlay: Option<Layered>,
 }
 
@@ -1974,7 +2234,7 @@ fn host_loop(
     make: impl FnOnce(&mut Ui) -> Box<dyn App>,
 ) -> bool {
     let Connected { conn, mut q, qh, st, compositor } = c;
-    let Opened { backend, access, state: (maximized, fullscreen_on), overlay } = opened;
+    let Opened { backend, access, state: (maximized, fullscreen_on, suspended), overlay } = opened;
     let data_device = match (&st.ddm, &st.seat, &overlay) {
         (Some(m), Some(s), None) => Some(m.get_data_device(s, &qh, ())),
         _ => None,
@@ -2043,6 +2303,7 @@ fn host_loop(
         repeat: None,
         access: access.map(|title| super::linux::access(wake.clone(), title)),
         overlay,
+        suspended,
     };
     runner::start(&mut host, &mut ui, app.as_mut());
     if !is_overlay {

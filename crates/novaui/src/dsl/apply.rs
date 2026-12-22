@@ -235,22 +235,79 @@ fn text_mut(ui: &mut Ui, id: Id, f: impl FnOnce(&mut TextContent)) -> bool {
     true
 }
 
+/// Batches layout and visual writes during element instantiation so `to_taffy()` and
+/// `set_visual()` run at most once per instantiated node.
+pub(super) struct PropBatch {
+    pub(super) layout: Layout,
+    pub(super) visual: Visual,
+    pub(super) layout_dirty: bool,
+    pub(super) visual_dirty: bool,
+}
+
+impl PropBatch {
+    pub(super) fn new(layout: Layout, visual: Visual) -> Self {
+        PropBatch { layout, visual, layout_dirty: false, visual_dirty: false }
+    }
+}
+
 /// Applies one property to an element. Returns false for an unknown property or a bad value.
 #[cfg_attr(any(debug_assertions, test), track_caller)]
 pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
+    apply_batched(ui, sheet, id, k, v, None)
+}
+
+#[cfg_attr(any(debug_assertions, test), track_caller)]
+pub(super) fn apply_batched(
+    ui: &mut Ui,
+    sheet: &Sheet,
+    id: Id,
+    k: &str,
+    v: &Val,
+    mut batch: Option<&mut PropBatch>,
+) -> bool {
     let t = &mut ui.tree;
     macro_rules! lay {
         ($f:ident, $val:expr) => {{
             let Some(x) = $val else { return false };
-            t.set_layout(id, |l| l.$f = x);
+            if let Some(b) = batch.as_deref_mut() {
+                b.layout.$f = x;
+                b.layout_dirty = true;
+            } else {
+                t.set_layout(id, |l| l.$f = x);
+            }
             true
+        }};
+    }
+    macro_rules! lay_with {
+        ($f:expr) => {{
+            if let Some(b) = batch.as_deref_mut() {
+                $f(&mut b.layout);
+                b.layout_dirty = true;
+            } else {
+                t.set_layout(id, $f);
+            }
         }};
     }
     macro_rules! vis {
         ($f:ident, $val:expr) => {{
             let Some(x) = $val else { return false };
-            t.set_visual(id, |vv| vv.$f = x);
+            if let Some(b) = batch.as_deref_mut() {
+                b.visual.$f = x;
+                b.visual_dirty = true;
+            } else {
+                t.set_visual(id, |vv| vv.$f = x);
+            }
             true
+        }};
+    }
+    macro_rules! vis_with {
+        ($f:expr) => {{
+            if let Some(b) = batch.as_deref_mut() {
+                $f(&mut b.visual);
+                b.visual_dirty = true;
+            } else {
+                t.set_visual(id, $f);
+            }
         }};
     }
     let color = |v: &Val| resolve_color(sheet, v);
@@ -269,7 +326,7 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
         // a text's size is `font-size`, an icon's or a path's `icon-size`.
         "size" => {
             let Some(x) = len(v) else { return false };
-            t.set_layout(id, |l| {
+            lay_with!(|l: &mut Layout| {
                 l.width = x;
                 l.height = x;
             });
@@ -289,24 +346,24 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
         "padding-left" | "padding-right" | "padding-top" | "padding-bottom" => {
             let Some(x) = num(v) else { return false };
             let Some(i) = side_named(k, "padding-") else { return false };
-            t.set_layout(id, |l| l.padding[i] = x);
+            lay_with!(|l: &mut Layout| l.padding[i] = x);
             true
         }
         "margin" => {
             let Some(s) = sides(sheet, v) else { return false };
-            t.set_layout(id, |l| l.margin = s.map(Len::Px));
+            lay_with!(|l: &mut Layout| l.margin = s.map(Len::Px));
             true
         }
         "margin-left" | "margin-right" | "margin-top" | "margin-bottom" => {
             let Some(x) = len(v) else { return false };
             let Some(i) = side_named(k, "margin-") else { return false };
-            t.set_layout(id, |l| l.margin[i] = x);
+            lay_with!(|l: &mut Layout| l.margin[i] = x);
             true
         }
         "left" | "right" | "top" | "bottom" => {
             let Some(x) = len(v) else { return false };
             let Some(i) = side_named(k, "") else { return false };
-            t.set_layout(id, |l| {
+            lay_with!(|l: &mut Layout| {
                 l.inset[i] = x;
                 l.position = Position::Absolute;
             });
@@ -318,7 +375,7 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
                 Val::Ident(s) if s == "relative" => Position::Relative,
                 _ => return false,
             };
-            t.set_layout(id, |l| l.position = p);
+            lay_with!(|l: &mut Layout| l.position = p);
             true
         }
         "direction" => {
@@ -327,7 +384,7 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
                 Val::Ident(s) if s == "column" => FlexDirection::Column,
                 _ => return false,
             };
-            t.set_layout(id, |l| l.direction = d);
+            lay_with!(|l: &mut Layout| l.direction = d);
             true
         }
         "shown" => {
@@ -339,7 +396,7 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
                     None => return false,
                 },
             };
-            t.set_layout(id, |l| l.display = if on { Display::Flex } else { Display::None });
+            lay_with!(|l: &mut Layout| l.display = if on { Display::Flex } else { Display::None });
             true
         }
         "align" | "align-self" => {
@@ -355,9 +412,9 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
                 _ => return false,
             };
             if k == "align" {
-                t.set_layout(id, |l| l.align_items = Some(a));
+                lay_with!(|l: &mut Layout| l.align_items = Some(a));
             } else {
-                t.set_layout(id, |l| l.align_self = Some(a));
+                lay_with!(|l: &mut Layout| l.align_self = Some(a));
             }
             true
         }
@@ -374,7 +431,7 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
                 },
                 _ => return false,
             };
-            t.set_layout(id, |l| l.justify = Some(j));
+            lay_with!(|l: &mut Layout| l.justify = Some(j));
             true
         }
         "bg" => vis!(bg, color(v).map(|c| (c[3] > 0.0).then_some(c))),
@@ -387,12 +444,16 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
         "underline" => vis!(underline, color(v).map(Some)),
         "underline-focus" => vis!(underline_focus, color(v).map(Some)),
         "border" => {
+            let cur_border_color = match batch.as_deref() {
+                Some(b) => b.visual.border_color,
+                None => t.el(id).visual().border_color,
+            };
             let (w, c) = match v {
                 Val::List(l) if l.len() == 2 => (num(&l[0]), color(&l[1])),
-                o => (num(o), Some(t.el(id).visual().border_color)),
+                o => (num(o), Some(cur_border_color)),
             };
             let (Some(w), Some(c)) = (w, c) else { return false };
-            t.set_visual(id, |vv| {
+            vis_with!(|vv: &mut Visual| {
                 vv.border = w;
                 vv.border_color = c;
             });
@@ -433,13 +494,13 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
         // The fg's alpha alone (an ink level computed from state, the colour kept).
         "fg-alpha" => {
             let Some(a) = num(v) else { return false };
-            t.set_visual(id, |vv| vv.fg[3] = a);
+            vis_with!(|vv: &mut Visual| vv.fg[3] = a);
             true
         }
         // A text's karaoke sweep: chars sung (negative: none), and the sung chars' colour.
         "sweep" => {
             let Some(n) = num(v) else { return false };
-            t.set_visual(id, |vv| vv.sweep = (n >= 0.0).then_some(n));
+            vis_with!(|vv: &mut Visual| vv.sweep = (n >= 0.0).then_some(n));
             true
         }
         // A text's units (`word`, `char`, `none`), their timing (`[first char, from, to, …]`,
@@ -485,7 +546,7 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
         }
         "sweep-alpha" => {
             let Some(a) = num(v) else { return false };
-            t.set_visual(id, |vv| vv.sweep_fg[3] = a);
+            vis_with!(|vv: &mut Visual| vv.sweep_fg[3] = a);
             true
         }
         // Moves the element as drawn (layout keeps its place): `translate: x, y` in dips.
@@ -519,7 +580,7 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
                 },
                 _ => return false,
             };
-            t.set_visual(id, |vv| vv.cursor = c);
+            vis_with!(|vv: &mut Visual| vv.cursor = c);
             true
         }
         "layer" => {
@@ -531,7 +592,7 @@ pub fn apply(ui: &mut Ui, sheet: &Sheet, id: Id, k: &str, v: &Val) -> bool {
             Val::Ident(s) | Val::Str(s) => {
                 let s = s.clone();
                 t.set_action(id, Some(&s));
-                t.set_visual(id, |vv| vv.hit = true);
+                vis_with!(|vv: &mut Visual| vv.hit = true);
                 true
             }
             _ => false,

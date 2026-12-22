@@ -26,7 +26,8 @@ impl Tree {
 
     /// Returns the canvas draw-list index when its 4-ary hit BVH is built and clean.
     fn bvh_hit_root(&self) -> Option<usize> {
-        (self.n_lists > 0 && !self.lists[0].hit_dirty).then_some(0)
+        (self.n_lists > 0 && !matches!(self.lists[0].bvh, BvhDirty::Partial { hit: true } | BvhDirty::Full))
+            .then_some(0)
     }
 
     fn hit_first_in<F: Fn(&El) -> bool>(&self, li: usize, x: i32, y: i32, pred: &F) -> Option<Id> {
@@ -46,8 +47,8 @@ impl Tree {
             if lv == 0 {
                 let start = idx * BVH_B;
                 let end = (start + BVH_B).min(list.leaves.len());
-                for (offset, b) in list.leaves[start..end].iter().enumerate().rev() {
-                    if b.hit.contains(x, y) {
+                for (offset, b) in list.leaves.hit[start..end].iter().enumerate().rev() {
+                    if b.contains(x, y) {
                         if let Some(id) = self.hit_first_leaf(list, start + offset, x, y, pred) {
                             return Some(id);
                         }
@@ -55,12 +56,12 @@ impl Tree {
                 }
             } else {
                 let child_lv = lv - 1;
-                let child_nodes = &list.levels[child_lv];
+                let child_hit = &list.levels[child_lv].hit;
                 let start = idx * BVH_B;
-                let end = (start + BVH_B).min(child_nodes.len());
+                let end = (start + BVH_B).min(child_hit.len());
                 // Push forward so LIFO pop visits right-to-left (topmost z-order first).
-                for (c, node) in child_nodes[start..end].iter().enumerate() {
-                    if node.hit.contains(x, y) && sp < stack.len() {
+                for (c, b) in child_hit[start..end].iter().enumerate() {
+                    if b.contains(x, y) && sp < stack.len() {
                         stack[sp] = (child_lv, start + c);
                         sp += 1;
                     }
@@ -84,7 +85,7 @@ impl Tree {
                 }
                 Item::Layer(i) => {
                     let e = &self.els[i as usize];
-                    let Some(child_li) = (e.alive && !e.hidden).then(|| self.list_of(i)).flatten() else {
+                    let Some(child_li) = (e.alive() && !e.hidden()).then(|| self.list_of(i)).flatten() else {
                         continue;
                     };
                     if let Some(id) = self.hit_first_in(child_li, x, y, pred) {
@@ -93,13 +94,16 @@ impl Tree {
                 }
                 Item::Group(g) => {
                     let e = &self.els[g as usize];
-                    let Some(child_li) =
-                        (e.alive && !e.hidden && e.gwclip.contains(x, y)).then(|| self.list_of(g)).flatten()
+                    let Some(gd) = (e.alive() && !e.hidden())
+                        .then(|| self.groups.get(&g))
+                        .flatten()
+                        .filter(|gd| gd.gwclip.contains(x, y))
                     else {
                         continue;
                     };
-                    let gx = x.saturating_sub(e.goff.0);
-                    let gy = y.saturating_sub(e.goff.1);
+                    let Some(child_li) = self.list_of(g) else { continue };
+                    let gx = x.saturating_sub(gd.goff.0);
+                    let gy = y.saturating_sub(gd.goff.1);
                     if let Some(id) = self.hit_first_in(child_li, gx, gy, pred) {
                         return Some(id);
                     }
@@ -127,19 +131,19 @@ impl Tree {
             if lv == 0 {
                 let start = idx * BVH_B;
                 let end = (start + BVH_B).min(list.leaves.len());
-                for (offset, b) in list.leaves[start..end].iter().enumerate().rev() {
-                    if b.hit.contains(x, y) {
+                for (offset, b) in list.leaves.hit[start..end].iter().enumerate().rev() {
+                    if b.contains(x, y) {
                         self.hit_all_leaf(list, start + offset, x, y, pred, out);
                     }
                 }
             } else {
                 let child_lv = lv - 1;
-                let child_nodes = &list.levels[child_lv];
+                let child_hit = &list.levels[child_lv].hit;
                 let start = idx * BVH_B;
-                let end = (start + BVH_B).min(child_nodes.len());
+                let end = (start + BVH_B).min(child_hit.len());
                 // Push forward so LIFO pop visits right-to-left (topmost z-order first).
-                for (c, node) in child_nodes[start..end].iter().enumerate() {
-                    if node.hit.contains(x, y) && sp < stack.len() {
+                for (c, b) in child_hit[start..end].iter().enumerate() {
+                    if b.contains(x, y) && sp < stack.len() {
                         stack[sp] = (child_lv, start + c);
                         sp += 1;
                     }
@@ -162,18 +166,22 @@ impl Tree {
                 }
                 Item::Layer(i) => {
                     let e = &self.els[i as usize];
-                    if let Some(child_li) = (e.alive && !e.hidden).then(|| self.list_of(i)).flatten() {
+                    if let Some(child_li) = (e.alive() && !e.hidden()).then(|| self.list_of(i)).flatten() {
                         self.hit_all_in(child_li, x, y, pred, out);
                     }
                 }
                 Item::Group(g) => {
                     let e = &self.els[g as usize];
-                    if let Some(child_li) =
-                        (e.alive && !e.hidden && e.gwclip.contains(x, y)).then(|| self.list_of(g)).flatten()
+                    if let Some(gd) = (e.alive() && !e.hidden())
+                        .then(|| self.groups.get(&g))
+                        .flatten()
+                        .filter(|gd| gd.gwclip.contains(x, y))
                     {
-                        let gx = x.saturating_sub(e.goff.0);
-                        let gy = y.saturating_sub(e.goff.1);
-                        self.hit_all_in(child_li, gx, gy, pred, out);
+                        if let Some(child_li) = self.list_of(g) {
+                            let gx = x.saturating_sub(gd.goff.0);
+                            let gy = y.saturating_sub(gd.goff.1);
+                            self.hit_all_in(child_li, gx, gy, pred, out);
+                        }
                     }
                 }
             }
@@ -219,12 +227,12 @@ impl Tree {
         }
         let mut g = e.grp;
         while g != NONE {
-            let ge = &self.els[g as usize];
-            (x, y) = (x + ge.goff.0, y + ge.goff.1);
-            if !ge.gwclip.contains(x, y) {
+            let gd = self.group_of(g);
+            (x, y) = (x + gd.goff.0, y + gd.goff.1);
+            if !gd.gwclip.contains(x, y) {
                 return false;
             }
-            g = ge.grp;
+            g = self.els[g as usize].grp;
         }
         true
     }
@@ -233,7 +241,10 @@ impl Tree {
     pub fn ancestors(&self, id: Id) -> impl Iterator<Item = Id> + '_ {
         let mut p = self.el(id).parent;
         std::iter::from_fn(move || {
-            let i = p?;
+            if p == NONE {
+                return None;
+            }
+            let i = p;
             p = self.els[i as usize].parent;
             Some(self.id_of(i))
         })
@@ -242,12 +253,12 @@ impl Tree {
     /// `id` is `of` or inside it; false when either is dead.
     pub fn is_descendant(&self, id: Id, of: Id) -> bool {
         let Some(of) = self.slot(of) else { return false };
-        let mut p = self.slot(id);
-        while let Some(i) = p {
-            if i == of {
+        let Some(mut p) = self.slot(id) else { return false };
+        while p != NONE {
+            if p == of {
                 return true;
             }
-            p = self.els[i as usize].parent;
+            p = self.els[p as usize].parent;
         }
         false
     }

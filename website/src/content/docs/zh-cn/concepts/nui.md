@@ -24,7 +24,7 @@ Column #face { align: center; gap: 16;
 | `#name` | 元素的 id：在 Rust 里是 `doc.id("name")` |
 | `.style` | 应用一个 `style` |
 | `Text "Hello"`、`Icon Play` | 写在种类后面的文字或字形 |
-| `$name` | 绑定：`doc.set(ui, "name", value)` 设置它，只有读它的元素会变 |
+| `$name` | 绑定：`doc.set(ui, "name", value)`（或在热路径上用 `doc.bind_handle("name")` 缓存 `BindId`，再调用 `doc.set_id(ui, handle, value)`），只有读它的元素会变 |
 | `@key` | 按键取字符串，来自应用的字符串表（`i18n`） |
 | `on-click: name` | 点击时向应用发送动作 `name` |
 | `token name = value;` | 样式表自己的令牌，优先于主题的 |

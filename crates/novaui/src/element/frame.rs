@@ -56,12 +56,12 @@ impl Tree {
             return false;
         }
         let e = &self.els[i as usize];
-        if !e.alive
-            || e.pkey.is_none()
+        if !e.alive()
+            || self.pos[i as usize].pkey.is_none()
             || e.layout.display == Display::None
-            || !e.definite_w
-            || !e.definite_h
-            || e.in_baseline
+            || !e.definite_w()
+            || !e.definite_h()
+            || e.in_baseline()
             || e.layout.aspect.is_some()
             || !e.size.0.is_finite()
             || !e.size.1.is_finite()
@@ -85,9 +85,12 @@ impl Tree {
         if e.layout.position == Position::Absolute {
             return true;
         }
-        let Some(p_idx) = e.parent else { return false };
+        let p_idx = e.parent;
+        if p_idx == NONE {
+            return false;
+        }
         let p = &self.els[p_idx as usize];
-        if !p.alive {
+        if !p.alive() {
             return false;
         }
         let p_row = p.layout.direction == FlexDirection::Row;
@@ -96,22 +99,22 @@ impl Tree {
         if e.layout.basis != Len::Auto && !auto_min_safe {
             return false;
         }
-        !p.may_shrink_main || auto_min_safe
+        !p.may_shrink_main() || auto_min_safe
     }
 
     /// Walks upward from `cur` for the nearest relayout boundary; `None` requires full layout.
-    fn find_boundary(&self, mut cur: Option<u32>) -> Option<u32> {
-        while let Some(i) = cur {
-            if self.is_relayout_boundary(i) {
-                return Some(i);
+    fn find_boundary(&self, mut cur: u32) -> Option<u32> {
+        while cur != NONE {
+            if self.is_relayout_boundary(cur) {
+                return Some(cur);
             }
-            cur = self.els[i as usize].parent;
+            cur = self.els[cur as usize].parent;
         }
         None
     }
 
     /// Queues `i` for relayout, isolating it to the nearest boundary starting at `start`.
-    fn touch_at(&mut self, i: u32, start: Option<u32>) {
+    fn touch_at(&mut self, i: u32, start: u32) {
         self.touched.push(i);
         self.layout_dirty = true;
         if !self.full_layout {
@@ -130,12 +133,12 @@ impl Tree {
 
     /// Element `i`'s intrinsic content changed (its own layout style did not).
     pub(super) fn touch_content(&mut self, i: u32) {
-        self.touch_at(i, Some(i));
+        self.touch_at(i, i);
     }
 
     /// Element `p`'s child list changed: `p` itself absorbs the change when it is a boundary.
     pub(super) fn touch_children(&mut self, p: u32) {
-        self.touch_at(p, Some(p));
+        self.touch_at(p, p);
     }
 
     /// The children of `p` changed: the tree's structure moved, and `p` is laid out again.
@@ -175,8 +178,8 @@ impl Tree {
         !self.changed.is_empty()
             || !self.damage.is_empty()
             || self.resized
-            || self.trim.due
-            || self.image_free.due
+            || self.trim.is_due()
+            || self.image_free.is_due()
             || self.exposed
             || self.layout_dirty
             || !self.pos_dirty.is_empty()
@@ -207,8 +210,9 @@ impl Tree {
     /// Damages where layer `i`'s composite (its quad and shadow) shows now: in the group and on
     /// the target it is composited into.
     pub(super) fn damage_comp(&mut self, i: u32) {
-        let e = &self.els[i as usize];
-        self.damage_grp(e.cgrp, e.ptgt, e.comp_shown());
+        let p = self.promoted_of(i);
+        let (cg, pt, r) = (p.cgrp, p.ptgt, p.comp_shown());
+        self.damage_grp(cg, pt, r);
     }
 
     /// Damages where everything under element `i` shows now: each descendant's own item, a layer
@@ -219,7 +223,7 @@ impl Tree {
         stack.clear();
         stack.extend(self.els[i as usize].children.iter().copied());
         while let Some(k) = stack.pop() {
-            if self.els[k as usize].promoted {
+            if self.els[k as usize].promoted() {
                 self.damage_comp(k);
             } else {
                 stack.extend(self.els[k as usize].children.iter().copied());
@@ -232,9 +236,9 @@ impl Tree {
     /// Damages `r`, given in the space of offset group `g`'s content (`NONE`: of target `tgt`).
     fn damage_grp(&mut self, mut g: u32, tgt: u32, mut r: Rect) {
         while g != NONE && !r.is_empty() {
-            let e = &self.els[g as usize];
-            r = r.translate(e.goff.0, e.goff.1).intersect(&e.gclip);
-            g = e.lgrp;
+            let gd = self.group_of(g);
+            r = r.translate(gd.goff.0, gd.goff.1).intersect(&gd.gclip);
+            g = self.els[g as usize].lgrp;
         }
         self.damage_in(tgt, r);
     }
@@ -243,9 +247,9 @@ impl Tree {
     pub(super) fn win_off(&self, mut g: u32) -> (i32, i32) {
         let (mut x, mut y) = (0, 0);
         while g != NONE {
-            let e = &self.els[g as usize];
-            (x, y) = (x + e.goff.0, y + e.goff.1);
-            g = e.grp;
+            let gd = self.group_of(g);
+            (x, y) = (x + gd.goff.0, y + gd.goff.1);
+            g = self.els[g as usize].grp;
         }
         (x, y)
     }
@@ -255,9 +259,10 @@ impl Tree {
         if g == NONE {
             return Rect::HUGE;
         }
-        let e = &self.els[g as usize];
-        let outer = self.group_vis(e.lgrp).intersect(&e.gclip);
-        outer.translate(-e.goff.0, -e.goff.1)
+        let gd = self.group_of(g);
+        let lgrp = self.els[g as usize].lgrp;
+        let outer = self.group_vis(lgrp).intersect(&gd.gclip);
+        outer.translate(-gd.goff.0, -gd.goff.1)
     }
 
     /// The clip an element's own item is finally drawn under, in its list's space.
@@ -285,7 +290,7 @@ impl Tree {
                     |_, _| 0.0,
                     |known, avail| {
                         let Some(e) = idx.map(|i| &els[i as usize]) else { return taffy::Size::ZERO };
-                        match &e.content {
+                        match e.content.as_ref() {
                             Content::Text(t) => {
                                 let st = t.style(s);
                                 let width = known.width.or(match avail.width {
@@ -333,8 +338,7 @@ impl Tree {
     pub(super) fn run_layout(&mut self) {
         for b in self.sub_loc_nodes.drain(..) {
             if let Some(e) = self.els.get_mut(b as usize) {
-                e.loc_override = false;
-                e.loc_tracked = false;
+                e.flags.set(F_LOC_OVERRIDE | F_LOC_TRACKED, false);
             }
         }
         let (w, h) = (self.w as f32 / self.scale, self.h as f32 / self.scale);
@@ -351,7 +355,7 @@ impl Tree {
     fn run_sub_layout(&mut self, b: u32) -> bool {
         let (node, old_w, old_h, orig_layout) = {
             let e = &self.els[b as usize];
-            (e.node, e.size.0, e.size.1, e.layout)
+            (e.node, e.size.0, e.size.1, *e.layout)
         };
         if !old_w.is_finite() || !old_h.is_finite() || old_w <= 0.0 || old_h <= 0.0 {
             return false;
@@ -376,9 +380,9 @@ impl Tree {
         // `compute_layout_with_measure` resets `b`'s `location` to `(0, 0)`; preserve `b.lay_loc`
         // until an ancestor layout refreshes `b`'s Taffy location.
         let e = &mut self.els[b as usize];
-        e.loc_override = true;
-        if !e.loc_tracked {
-            e.loc_tracked = true;
+        e.flags.set(F_LOC_OVERRIDE, true);
+        if !e.loc_tracked() {
+            e.flags.set(F_LOC_TRACKED, true);
             self.sub_loc_nodes.push(b);
         }
         matches!(
@@ -393,7 +397,7 @@ impl Tree {
     /// full layout from `root`.
     pub(super) fn try_sub_layouts(&mut self) -> bool {
         let mut subs = std::mem::take(&mut self.sub_layouts);
-        subs.retain(|&b| self.els.get(b as usize).is_some_and(|e| e.alive));
+        subs.retain(|&b| self.els.get(b as usize).is_some_and(|e| e.alive()));
         if subs.is_empty() {
             self.sub_layouts = subs;
             return false;
@@ -419,11 +423,11 @@ impl Tree {
             let on_path = &self.on_path;
             subs.retain(|&b| {
                 let mut cur = els[b as usize].parent;
-                while let Some(p) = cur {
-                    if on_path[p as usize] == mark_gen {
+                while cur != NONE {
+                    if on_path[cur as usize] == mark_gen {
                         return false;
                     }
-                    cur = els[p as usize].parent;
+                    cur = els[cur as usize].parent;
                 }
                 true
             });
@@ -442,15 +446,15 @@ impl Tree {
             let els = &self.els;
             let on_path = &self.on_path;
             self.pos_dirty.retain(|&r| {
-                if !els.get(r as usize).is_some_and(|e| e.alive) {
+                if !els.get(r as usize).is_some_and(|e| e.alive()) {
                     return false;
                 }
-                let mut cur = Some(r);
-                while let Some(i) = cur {
-                    if on_path[i as usize] == mark_gen {
+                let mut cur = r;
+                while cur != NONE {
+                    if on_path[cur as usize] == mark_gen {
                         return true;
                     }
-                    cur = els[i as usize].parent;
+                    cur = els[cur as usize].parent;
                 }
                 outside.push(r);
                 false
@@ -460,7 +464,7 @@ impl Tree {
                 outside.dedup();
                 self.bump_path_gen();
                 for &r in &outside {
-                    if self.els[r as usize].alive {
+                    if self.els[r as usize].alive() {
                         self.position_inner(r, false);
                     }
                 }
@@ -478,7 +482,7 @@ impl Tree {
         }
         if !all_ok {
             for &b in &subs {
-                if self.els[b as usize].alive {
+                if self.els[b as usize].alive() {
                     let node = self.els[b as usize].node;
                     taffy_ok(self.taffy.mark_dirty(node));
                 }
@@ -503,15 +507,16 @@ impl Tree {
         let n = self.touched.len();
         for k in 0..n + self.pos_dirty.len() {
             let mut i = if k < n { self.touched[k] } else { self.pos_dirty[k - n] };
-            if !self.els.get(i as usize).is_some_and(|e| e.alive) {
+            if !self.els.get(i as usize).is_some_and(|e| e.alive()) {
                 continue;
             }
             while (i as usize) < self.on_path.len() && self.on_path[i as usize] != gen {
                 self.on_path[i as usize] = gen;
-                match self.els[i as usize].parent {
-                    Some(p) => i = p,
-                    None => break,
+                let p = self.els[i as usize].parent;
+                if p == NONE {
+                    break;
                 }
+                i = p;
             }
         }
         for &b in &subs {
@@ -557,10 +562,10 @@ impl Tree {
         seen_layers.clear();
         while let Some((i, list, depth, lg, g)) = stack.pop() {
             let e = &self.els[i as usize];
-            if !e.alive {
+            if !e.alive() {
                 continue;
             }
-            let (promoted, group) = (e.promoted, e.group && !e.promoted);
+            let (promoted, group) = (e.promoted(), e.group() && !e.promoted());
             let at = self.lists[list as usize].items.len() as u32;
             let own = if promoted || group {
                 self.new_list()
@@ -573,9 +578,10 @@ impl Tree {
             e.grp = g;
             e.own = own;
             if promoted {
-                e.comp_slot = at;
-                e.comp_list = list;
-                e.cgrp = lg;
+                let pd = self.promoted.entry(i).or_default();
+                pd.comp_slot = at;
+                pd.comp_list = list;
+                pd.cgrp = lg;
                 e.slot = 0;
                 e.slot_list = own;
                 e.lgrp = NONE;
@@ -583,18 +589,21 @@ impl Tree {
                 e.slot = at;
                 e.slot_list = list;
                 e.lgrp = lg;
-                e.comp_list = u32::MAX;
-                e.cgrp = NONE;
+                if let Some(pd) = self.promoted.get_mut(&i) {
+                    pd.comp_list = u32::MAX;
+                    pd.cgrp = NONE;
+                }
             }
             if group {
-                e.gslot = at + 1;
-                e.gslot_list = list;
-            } else {
-                e.gslot_list = u32::MAX;
+                let gd = self.groups.entry(i).or_default();
+                gd.gslot = at + 1;
+                gd.gslot_list = list;
+            } else if let Some(gd) = self.groups.get_mut(&i) {
+                gd.gslot_list = u32::MAX;
             }
             let e = &self.els[i as usize];
             self.order.push(i);
-            if e.visual.material.is_some() {
+            if e.has_material() {
                 self.materials.push(i);
             }
             // What the children's items go into.
@@ -653,51 +662,50 @@ impl Tree {
     /// may_shrink_main, child_lay_flags)`.
     fn containment_state(&self, i: u32, w: f32, h: f32, parent_flags: u8) -> (bool, bool, bool, bool, u8) {
         let e = &self.els[i as usize];
-        let e_lay = e.layout;
-        let (def_w, def_h, in_baseline) = match e.parent {
-            None => (true, true, false),
-            Some(p_idx) => {
-                let p_lay = self.els[p_idx as usize].layout;
-                let p_def_w = parent_flags & LAY_DEF_W != 0;
-                let p_def_h = parent_flags & LAY_DEF_H != 0;
-                let p_base = parent_flags & LAY_BASELINE != 0;
-                let px_ok = |l: Len| matches!(l, Len::Px(v) if v.is_finite());
-                let pct_ok = |l: Len| matches!(l, Len::Pct(v) if v.is_finite());
-                let inset_ok = |l: Len| matches!(l, Len::Px(v) | Len::Pct(v) if v.is_finite());
-                if e_lay.position == Position::Absolute {
-                    let dw = px_ok(e_lay.width)
-                        || (pct_ok(e_lay.width) && p_def_w)
-                        || (inset_ok(e_lay.inset[side::LEFT]) && inset_ok(e_lay.inset[side::RIGHT]));
-                    let dh = px_ok(e_lay.height)
-                        || (pct_ok(e_lay.height) && p_def_h)
-                        || (inset_ok(e_lay.inset[side::TOP]) && inset_ok(e_lay.inset[side::BOTTOM]));
-                    (dw, dh, false)
-                } else {
-                    let p_row = p_lay.direction == FlexDirection::Row;
-                    let align = e_lay.align_self.or(p_lay.align_items).unwrap_or(AlignItems::Stretch);
-                    let stretch_w = !p_row
-                        && !p_lay.wrap
-                        && p_def_w
-                        && e_lay.width == Len::Auto
-                        && align == AlignItems::Stretch
-                        && e_lay.margin[side::LEFT] != Len::Auto
-                        && e_lay.margin[side::RIGHT] != Len::Auto;
-                    let stretch_h = p_row
-                        && !p_lay.wrap
-                        && p_def_h
-                        && e_lay.height == Len::Auto
-                        && align == AlignItems::Stretch
+        let e_lay = *e.layout;
+        let (def_w, def_h, in_baseline) = if e.parent == NONE {
+            (true, true, false)
+        } else {
+            let p_lay = *self.els[e.parent as usize].layout;
+            let p_def_w = parent_flags & LAY_DEF_W != 0;
+            let p_def_h = parent_flags & LAY_DEF_H != 0;
+            let p_base = parent_flags & LAY_BASELINE != 0;
+            let px_ok = |l: Len| matches!(l, Len::Px(v) if v.is_finite());
+            let pct_ok = |l: Len| matches!(l, Len::Pct(v) if v.is_finite());
+            let inset_ok = |l: Len| matches!(l, Len::Px(v) | Len::Pct(v) if v.is_finite());
+            if e_lay.position == Position::Absolute {
+                let dw = px_ok(e_lay.width)
+                    || (pct_ok(e_lay.width) && p_def_w)
+                    || (inset_ok(e_lay.inset[side::LEFT]) && inset_ok(e_lay.inset[side::RIGHT]));
+                let dh = px_ok(e_lay.height)
+                    || (pct_ok(e_lay.height) && p_def_h)
+                    || (inset_ok(e_lay.inset[side::TOP]) && inset_ok(e_lay.inset[side::BOTTOM]));
+                (dw, dh, false)
+            } else {
+                let p_row = p_lay.direction == FlexDirection::Row;
+                let align = e_lay.align_self.or(p_lay.align_items).unwrap_or(AlignItems::Stretch);
+                let stretch_w = !p_row
+                    && !p_lay.wrap
+                    && p_def_w
+                    && e_lay.width == Len::Auto
+                    && align == AlignItems::Stretch
+                    && e_lay.margin[side::LEFT] != Len::Auto
+                    && e_lay.margin[side::RIGHT] != Len::Auto;
+                let stretch_h = p_row
+                    && !p_lay.wrap
+                    && p_def_h
+                    && e_lay.height == Len::Auto
+                    && align == AlignItems::Stretch
+                    && e_lay.margin[side::TOP] != Len::Auto
+                    && e_lay.margin[side::BOTTOM] != Len::Auto;
+                let dw = px_ok(e_lay.width) || (pct_ok(e_lay.width) && p_def_w) || stretch_w;
+                let dh = px_ok(e_lay.height) || (pct_ok(e_lay.height) && p_def_h) || stretch_h;
+                let base = p_base
+                    || (p_row
+                        && align == AlignItems::Baseline
                         && e_lay.margin[side::TOP] != Len::Auto
-                        && e_lay.margin[side::BOTTOM] != Len::Auto;
-                    let dw = px_ok(e_lay.width) || (pct_ok(e_lay.width) && p_def_w) || stretch_w;
-                    let dh = px_ok(e_lay.height) || (pct_ok(e_lay.height) && p_def_h) || stretch_h;
-                    let base = p_base
-                        || (p_row
-                            && align == AlignItems::Baseline
-                            && e_lay.margin[side::TOP] != Len::Auto
-                            && e_lay.margin[side::BOTTOM] != Len::Auto);
-                    (dw, dh, base)
-                }
+                        && e_lay.margin[side::BOTTOM] != Len::Auto);
+                (dw, dh, base)
             }
         };
 
@@ -733,7 +741,7 @@ impl Tree {
             let mut all_unshrunk = true;
             for &k in &e.children {
                 let ke = &self.els[k as usize];
-                if !ke.alive || ke.layout.display == Display::None || ke.layout.position == Position::Absolute {
+                if !ke.alive() || ke.layout.display == Display::None || ke.layout.position == Position::Absolute {
                     continue;
                 }
                 flow_count += 1;
@@ -818,55 +826,65 @@ impl Tree {
     fn position_inner(&mut self, start: u32, from_sub_layout: bool) {
         // Context of `start` from its parent.
         let s = self.scale;
-        let ctx = match self.els[start as usize].parent {
-            None => Ctx { tclip: Rect::new(0, 0, self.w, self.h), wclip: Rect::HUGE, ..NO_CTX },
-            Some(p) => self.els[p as usize].kid,
+        let p = self.els[start as usize].parent;
+        let ctx = if p == NONE {
+            Ctx { tclip: Rect::new(0, 0, self.w, self.h), wclip: Rect::HUGE, ..NO_CTX }
+        } else {
+            self.pos[p as usize].kid
         };
         let mut stack = std::mem::take(&mut self.pos_stack);
         stack.clear();
         stack.push((start, ctx));
         while let Some((i, c)) = stack.pop() {
             let node = self.els[i as usize].node;
-            let use_saved_loc = if from_sub_layout { i == start } else { self.els[i as usize].loc_override };
+            let use_saved_loc = if from_sub_layout { i == start } else { self.els[i as usize].loc_override() };
             let tlay = self
                 .taffy
                 .layout(node)
                 .map(|l| (l.location.x, l.location.y, l.size.width, l.size.height))
                 .unwrap_or_default();
-            let (lx, ly) = if use_saved_loc { self.els[i as usize].lay_loc } else { (tlay.0, tlay.1) };
+            let (lx, ly) = if use_saved_loc { self.pos[i as usize].lay_loc } else { (tlay.0, tlay.1) };
             let lay = (lx, ly, tlay.2, tlay.3);
             let key = PosKey { c, lay };
             // Same context, same box, nothing changed under it: the subtree stands as it was.
             if i != start
-                && self.els[i as usize].pkey == Some(key)
+                && self.pos[i as usize].pkey == Some(key)
                 && !self.walk_all
                 && self.on_path.get(i as usize).is_none_or(|&g| g != self.path_gen)
             {
-                if from_sub_layout && self.els[i as usize].loc_override {
-                    self.els[i as usize].loc_override = false;
+                if from_sub_layout && self.els[i as usize].loc_override() {
+                    self.els[i as usize].flags.set(F_LOC_OVERRIDE, false);
                 }
                 continue;
             }
             self.stats.positioned += 1;
             let (def_w, def_h, in_baseline, may_shrink_main, child_lay_flags) =
                 self.containment_state(i, lay.2, lay.3, c.lay_flags);
-            let e = &mut self.els[i as usize];
-            e.pkey = Some(key);
+            let ps = &mut self.pos[i as usize];
+            ps.pkey = Some(key);
             if !use_saved_loc {
-                e.lay_loc = (lx, ly);
-                e.loc_override = false;
+                ps.lay_loc = (lx, ly);
             }
-            e.definite_w = def_w;
-            e.definite_h = def_h;
-            e.in_baseline = in_baseline;
-            e.may_shrink_main = may_shrink_main;
+            let e = &mut self.els[i as usize];
+            if !use_saved_loc {
+                e.flags.set(F_LOC_OVERRIDE, false);
+            }
+            e.flags.set(F_DEF_W, def_w);
+            e.flags.set(F_DEF_H, def_h);
+            e.flags.set(F_IN_BASELINE, in_baseline);
+            e.flags.set(F_MAY_SHRINK_MAIN, may_shrink_main);
             let old_abs = e.abs;
             let old_wclip = e.wclip;
-            let old_hidden = e.hidden;
-            let old_goff = e.goff;
-            let old_gwclip = e.gwclip;
+            let old_hidden = e.hidden();
+            let promoted = e.promoted();
             // A group moves in whole pixels, after rounding, so its content rounds as at rest.
-            let group = e.group && !e.promoted;
+            let group = e.group() && !promoted;
+            let (old_goff, old_gwclip) = if group {
+                let gd = self.groups.get(&i).copied().unwrap_or_default();
+                (gd.goff, gd.gwclip)
+            } else {
+                ((0, 0), Rect::EMPTY)
+            };
             let (gx, gy) =
                 if group { ((e.translate.0 * s).round() as i32, (e.translate.1 * s).round() as i32) } else { (0, 0) };
             let (tx, ty) = if group { (0.0, 0.0) } else { e.translate };
@@ -876,14 +894,14 @@ impl Tree {
             // vertical centring come from it, not from the pixel rect. A box that grows or shrinks
             // by less than a pixel keeps its rect but can still change where the text breaks or
             // ellipsizes, so a size change re-records text even when the rect stands.
-            let text_resized = e.size != (lay.2, lay.3) && matches!(e.content, Content::Text(_));
+            let text_resized = e.size != (lay.2, lay.3) && matches!(e.content.as_ref(), Content::Text(_));
             e.size = (lay.2, lay.3);
             let x0 = px(x, s);
             let y0 = px(y, s);
             // A layer's size comes from its box alone: from its edges, a translation by a fraction
             // of a pixel would make it a pixel wider or narrower, and a resized layer is rastered
             // again whole (frame after frame while it moves).
-            let abs = if e.promoted {
+            let abs = if promoted {
                 Rect::new(x0, y0, (lay.2 * s).round() as i32, (lay.3 * s).round() as i32)
             } else {
                 Rect::new(x0 + gx, y0 + gy, px(x + lay.2, s) - x0, px(y + lay.3, s) - y0)
@@ -894,28 +912,29 @@ impl Tree {
             e.abs = abs;
             e.wclip = c.wclip;
             let hidden = c.hidden || !e.shows_itself();
-            let old = (e.trect, e.tclip, e.opacity, e.hidden, e.tgt);
+            let old = (e.trect, e.tclip, e.opacity, old_hidden, e.tgt);
             let mut comp_change = None;
             let (child_origin, child_tgt, child_opacity);
-            if e.promoted {
+            if promoted {
+                let pd = self.promoted.entry(i).or_default();
                 let prect = abs.translate(-c.origin.0, -c.origin.1);
                 let pop = c.opacity * e.visual.opacity;
-                let changed_comp = prect != e.prect
-                    || pop != e.popacity
-                    || c.tclip != e.pclip
-                    || hidden != e.hidden
-                    || e.ptgt != c.tgt;
+                let changed_comp = prect != pd.prect
+                    || pop != pd.popacity
+                    || c.tclip != pd.pclip
+                    || hidden != old_hidden
+                    || pd.ptgt != c.tgt;
                 if changed_comp {
-                    comp_change = Some((e.ptgt, e.comp_shown()));
+                    comp_change = Some((pd.ptgt, pd.comp_shown()));
                 }
-                e.ptgt = c.tgt;
-                e.prect = prect;
-                e.pclip = c.tclip;
-                e.popacity = pop;
-                let pad = if e.visual.clip { 0 } else { (LAYER_PAD * s).ceil() as i32 };
-                if pad != e.lpad {
-                    comp_change = Some((e.ptgt, e.comp_shown()));
-                    e.lpad = pad;
+                pd.ptgt = c.tgt;
+                pd.prect = prect;
+                pd.pclip = c.tclip;
+                pd.popacity = pop;
+                let pad = if e.vis_clip() { 0 } else { (LAYER_PAD * s).ceil() as i32 };
+                if pad != pd.lpad {
+                    comp_change = Some((pd.ptgt, pd.comp_shown()));
+                    pd.lpad = pad;
                 }
                 e.tgt = i;
                 e.trect = Rect::new(pad, pad, abs.w, abs.h);
@@ -936,8 +955,8 @@ impl Tree {
                 child_tgt = c.tgt;
                 child_opacity = e.opacity;
             }
-            e.hidden = hidden;
-            let new = (e.trect, e.tclip, e.opacity, e.hidden, e.tgt);
+            e.flags.set(F_HIDDEN, hidden);
+            let new = (e.trect, e.tclip, e.opacity, hidden, e.tgt);
             let mut flag = if text_resized
                 || old.0.w != new.0.w
                 || old.0.h != new.0.h
@@ -953,24 +972,31 @@ impl Tree {
             } else {
                 0
             };
-            let pending = e.text_pending && flag & MOVE != 0;
-            let clip_self = e.visual.clip;
+            let pending = e.text_pending() && flag & MOVE != 0;
+            let clip_self = e.vis_clip();
             let mut child_tclip = if clip_self { e.tclip.intersect(&e.trect) } else { e.tclip };
             let mut child_wclip = if clip_self { c.wclip.intersect(&abs) } else { c.wclip };
             // A layer's content is laid on its pixel origin: moved by a fraction of a pixel, the
             // children would round to other pixels inside it and the layer would be rastered
             // again every frame of the motion. The composite is pixel-aligned anyway.
-            let (fx, fy) = if e.promoted { (x - abs.x as f32 / s, y - abs.y as f32 / s) } else { (0.0, 0.0) };
+            let (fx, fy) = if promoted { (x - abs.x as f32 / s, y - abs.y as f32 / s) } else { (0.0, 0.0) };
             let (mut cx, mut cy) = (x - fx - e.scroll.0, y - fy - e.scroll.1);
             // A group's content is laid out as if it stood still and unscrolled, unclipped by
             // what is around it: its offset and those clips are applied when it is drawn.
             let mut moved = None;
+            let (mut ghit_changed, mut gslot_list, mut gslot) = (false, NONE, 0);
             if group {
                 let goff = (gx - (e.scroll.0 * s).round() as i32, gy - (e.scroll.1 * s).round() as i32);
-                if goff != e.goff || child_tclip != e.gclip {
-                    moved = Some((e.goff, e.gclip));
+                let gd = self.groups.entry(i).or_default();
+                if goff != gd.goff || child_tclip != gd.gclip {
+                    moved = Some((gd.goff, gd.gclip));
                 }
-                (e.goff, e.gclip, e.gwclip) = (goff, child_tclip, child_wclip);
+                gd.goff = goff;
+                gd.gclip = child_tclip;
+                gd.gwclip = child_wclip;
+                ghit_changed = gd.goff != old_goff || gd.gwclip != old_gwclip;
+                gslot_list = gd.gslot_list;
+                gslot = gd.gslot;
                 (child_tclip, child_wclip) = (Rect::HUGE, Rect::HUGE);
                 (cx, cy) = (x, y);
             }
@@ -985,14 +1011,16 @@ impl Tree {
                 hidden,
                 lay_flags: child_lay_flags,
             };
-            e.kid = kid;
-            let hit_changed = e.abs != old_abs || e.wclip != old_wclip || e.hidden != old_hidden;
-            let ghit_changed = group && (e.goff != old_goff || e.gwclip != old_gwclip);
-            let hidden_changed = e.hidden != old_hidden;
-            let (slot_list, slot, comp_list, comp_slot, gslot_list, gslot) =
-                (e.slot_list, e.slot, e.comp_list, e.comp_slot, e.gslot_list, e.gslot);
-            let promoted = e.promoted;
-            let cg = e.cgrp;
+            self.pos[i as usize].kid = kid;
+            let hit_changed = e.abs != old_abs || e.wclip != old_wclip || hidden != old_hidden;
+            let hidden_changed = hidden != old_hidden;
+            let (slot_list, slot) = (e.slot_list, e.slot);
+            let (comp_list, comp_slot, cg) = if promoted {
+                let pd = self.promoted_of(i);
+                (pd.comp_list, pd.comp_slot, pd.cgrp)
+            } else {
+                (u32::MAX, 0, NONE)
+            };
             if pending && self.pending_text_shows(i) {
                 flag = PAINT;
             }
@@ -1018,7 +1046,7 @@ impl Tree {
                 self.group_moved(i, off, clip);
             }
             if promoted {
-                let pad = self.els[i as usize].lpad;
+                let pad = self.promoted_of(i).lpad;
                 let (w, h) = (abs.w.max(1) + 2 * pad, abs.h.max(1) + 2 * pad);
                 if let Some(l) = self.layers.get_mut(&i) {
                     if l.w != w || l.h != h {
@@ -1046,34 +1074,39 @@ impl Tree {
         let mut text_margin = 0;
         let vis = self.vis_clip(i);
         let e = &self.els[i as usize];
-        if !e.hidden && e.trect.w > 0 && e.trect.h > 0 {
+        if !e.hidden() && e.trect.w > 0 && e.trect.h > 0 {
             let (w, h) = (e.trect.w, e.trect.h);
             let v = &e.visual;
+            let x = e.visual_extra.as_deref();
             let mut r = Rect::new(0, 0, w, h);
             if v.scale != 1.0 || v.scale_x != 1.0 {
                 let (nw, nh) = ((w as f32 * v.scale * v.scale_x).round() as i32, (h as f32 * v.scale).round() as i32);
                 r = Rect::new((w - nw) / 2, (h - nh) / 2, nw, nh);
             }
-            let plate = if v.plate.is_some() { plate_rect(v.plate, Rect::new(0, 0, w, h), s) } else { r };
+            let v_plate = x.and_then(|e| e.plate);
+            let plate = if v_plate.is_some() { plate_rect(v_plate, Rect::new(0, 0, w, h), s) } else { r };
             let radius = v.radius * s * v.scale;
-            let bg = if e.disabled {
+            let bg = if e.disabled() {
                 v.bg
-            } else if e.lit {
-                if e.pressed { v.bg_lit_press.or(v.bg_lit) } else { v.bg_lit }.or(v.bg)
-            } else if e.focused && v.bg_focus.is_some() {
-                v.bg_focus
-            } else if e.pressed {
-                v.bg_press.or(v.bg_hover).or(v.bg)
-            } else if e.hovered {
-                v.bg_hover.or(v.bg)
+            } else if e.lit() {
+                let bg_lit = x.and_then(|e| e.bg_lit);
+                let bg_lit_press = x.and_then(|e| e.bg_lit_press);
+                if e.pressed() { bg_lit_press.or(bg_lit) } else { bg_lit }.or(v.bg)
+            } else if e.focused() && x.is_some_and(|e| e.bg_focus.is_some()) {
+                x.and_then(|e| e.bg_focus)
+            } else if e.pressed() {
+                x.and_then(|e| e.bg_press.or(e.bg_hover)).or(v.bg)
+            } else if e.hovered() {
+                x.and_then(|e| e.bg_hover).or(v.bg)
             } else {
                 v.bg
             };
             // A layer's are drawn where it is composited (`collect_list`).
-            if !e.promoted {
-                under_plate(v, plate, radius, s, 1.0, |p| prims.push(p));
+            if !e.promoted() {
+                under_plate(x, plate, radius, s, 1.0, |p| prims.push(p));
             }
-            let border_color = if e.focused { v.border_focus.unwrap_or(v.border_color) } else { v.border_color };
+            let border_color =
+                if e.focused() { x.and_then(|e| e.border_focus).unwrap_or(v.border_color) } else { v.border_color };
             if bg.is_some() || v.border > 0.0 {
                 prims.push(Prim::Quad {
                     rect: plate,
@@ -1086,10 +1119,12 @@ impl Tree {
             }
             // The bottom line: inside the rounded plate, clipped to it by drawing it as a thin
             // quad over the plate's flat part (radius-wide insets at the corners).
-            let line = if e.focused {
-                v.underline_focus.map(|c| (c, 2.0)).or(v.underline.map(|c| (c, 1.0)))
+            let underline = x.and_then(|e| e.underline);
+            let underline_focus = x.and_then(|e| e.underline_focus);
+            let line = if e.focused() {
+                underline_focus.map(|c| (c, 2.0)).or(underline.map(|c| (c, 1.0)))
             } else {
-                v.underline.map(|c| (c, 1.0))
+                underline.map(|c| (c, 1.0))
             };
             if let Some((c, th)) = line {
                 let th = (th * s).round().max(1.0) as i32;
@@ -1103,20 +1138,21 @@ impl Tree {
                     border_color: TRANSPARENT,
                 });
             }
-            let fg = if e.disabled {
-                v.fg_disabled.unwrap_or(v.fg)
-            } else if e.off {
-                v.fg_off.unwrap_or(v.fg)
-            } else if e.hovered || e.pressed {
-                v.fg_hover.unwrap_or(v.fg)
+            let fg = if e.disabled() {
+                x.and_then(|e| e.fg_disabled).unwrap_or(v.fg)
+            } else if e.off() {
+                x.and_then(|e| e.fg_off).unwrap_or(v.fg)
+            } else if e.hovered() || e.pressed() {
+                x.and_then(|e| e.fg_hover).unwrap_or(v.fg)
             } else {
                 v.fg
             };
-            match &e.content {
+            match e.content.as_ref() {
                 Content::Text(t) => {
                     let st = t.style(s).scaled(v.scale);
                     let pad_px = (2.0 * s) as i32;
-                    let outside = !v.underline_hover && !e.trect.inflate(pad_px).intersects(&vis);
+                    let underline_hover = e.vis_underline_hover();
+                    let outside = !underline_hover && !e.trect.inflate(pad_px).intersects(&vis);
                     if outside {
                         text_margin = pad_px + self.text.ink_margin(&t.text, t.weight, st.size);
                     }
@@ -1134,10 +1170,12 @@ impl Tree {
                         let y = (pad[0] * s).round() as i32 + (content_h - para.h) / 2;
 
                         let mut clip = Rect::new(0, 0, w, h).inflate((2.0 * s) as i32);
-                        let sweep = v.sweep.map(|at| crate::style::Sweep { at, lit: v.sweep_fg });
-                        let units = match &v.units {
+                        let sweep = x.and_then(|e| e.sweep.map(|at| crate::style::Sweep { at, lit: e.sweep_fg }));
+                        let text_rotate = x.map_or(0.0, |e| e.text_rotate);
+                        let text_origin = x.map_or([0.0; 2], |e| e.text_origin);
+                        let units = match x.and_then(|e| e.units.as_ref()) {
                             Some(u) if u.fx.len() <= crate::style::UnitFx::MAX_UNITS => Some(u.clone()),
-                            _ if v.text_rotate != 0.0 => Some(Default::default()),
+                            _ if text_rotate != 0.0 => Some(Default::default()),
                             _ => None,
                         };
                         match units {
@@ -1145,8 +1183,7 @@ impl Tree {
                                 // A unit moves at most a line, scales 2×, turns 45° and glows 16
                                 // (`UnitFx::clamped`); the text turns about its centre and `text-origin`.
                                 clip = clip.inflate((st.line.ceil() as i32 * 2).max(para.w / 2 + para.h));
-                                let turn =
-                                    (v.text_rotate, [v.text_origin[0] * s * v.scale, v.text_origin[1] * s * v.scale]);
+                                let turn = (text_rotate, [text_origin[0] * s * v.scale, text_origin[1] * s * v.scale]);
                                 // About a far origin the text sweeps an arc as wide as the origin is far.
                                 let far = turn.1[0].abs().max(turn.1[1].abs()) * 2.0;
                                 clip = clip.inflate(far.ceil() as i32);
@@ -1154,7 +1191,7 @@ impl Tree {
                             }
                             _ => self.text.prims_para(&para, pl, y, fg, sweep, clip, &mut prims),
                         }
-                        if v.underline_hover && e.hovered && para.ink_w > 0 {
+                        if underline_hover && e.hovered() && para.ink_w > 0 {
                             let x0 = pl
                                 + match t.align {
                                     crate::text::Align::Start => 0,
@@ -1208,7 +1245,7 @@ impl Tree {
                 }
             }
             // Over the rest and never faded: an invisible hit area shows where the focus is.
-            if e.ring {
+            if e.ring() {
                 focus_visual(Rect::new(0, 0, w, h), v.radius * s, s, &mut prims);
             }
         }
@@ -1232,7 +1269,7 @@ impl Tree {
         }
         e.prims = prims;
         e.local = local;
-        e.text_pending = text_pending;
+        e.flags.set(F_TEXT_PENDING, text_pending);
         e.text_margin = text_margin;
     }
 
@@ -1247,26 +1284,26 @@ impl Tree {
             fresh[i as usize] = true;
         }
         for i in 0..self.els.len() as u32 {
-            if fresh[i as usize] || !self.els[i as usize].alive {
+            if fresh[i as usize] || !self.els[i as usize].alive() {
                 continue;
             }
             let e = &self.els[i as usize];
-            let kept = (e.prims.clone(), e.local, e.text_pending, e.text_margin);
+            let kept = (e.prims.clone(), e.local, e.text_pending(), e.text_margin);
             let kept_pages = e.pages;
             let painted = e.shown(kept.1);
             self.record(i);
             let e = &mut self.els[i as usize];
             // Text that scrolled out keeps what it drew (it is deferred, not stale).
-            let same = e.prims == kept.0 || (e.text_pending && !kept.2);
+            let same = e.prims == kept.0 || (e.text_pending() && !kept.2);
             let (prims, local, pending, margin) = kept;
             let now = std::mem::replace(&mut e.prims, prims);
             let diff = (!same).then(|| (now, what(e)));
             e.local = local;
-            e.text_pending = pending;
+            e.flags.set(F_TEXT_PENDING, pending);
             e.text_margin = margin;
             let now_pages = std::mem::replace(&mut e.pages, kept_pages);
             self.text.repage(now_pages, kept_pages);
-            if self.text.reset || self.text.has_stale() || self.text.slug.has_reset() {
+            if self.text.reset || self.text.has_stale() || self.text.slug.as_ref().is_some_and(|s| s.has_reset()) {
                 // The atlas filled while recording again: tiles moved, nothing can be compared.
                 // This frame paints everything with text again.
                 self.paint();
@@ -1325,7 +1362,7 @@ impl Tree {
                 for i in list.drain(..) {
                     let e = &mut self.els[i as usize];
                     e.page_tracked &= !bit;
-                    let repaint = e.alive && e.pages & bit != 0;
+                    let repaint = e.alive() && e.pages & bit != 0;
                     if repaint {
                         self.flag(i, PAINT);
                     }
@@ -1333,11 +1370,11 @@ impl Tree {
                 self.page_els[p] = list;
             }
         }
-        if self.text.slug.take_reset() {
+        if self.text.slug.as_mut().is_some_and(|s| s.take_reset()) {
             for i in 0..self.els.len() as u32 {
                 let repaint = {
                     let e = &self.els[i as usize];
-                    e.alive && e.prims.iter().any(|p| matches!(p, Prim::Slug { .. }))
+                    e.alive() && e.prims.iter().any(|p| matches!(p, Prim::Slug { .. }))
                 };
                 if repaint {
                     self.flag(i, PAINT);
@@ -1347,7 +1384,7 @@ impl Tree {
         let mut changed = std::mem::take(&mut self.changed);
         for i in changed.drain(..) {
             let invalid = std::mem::take(&mut self.els[i as usize].invalid);
-            if invalid == 0 || !self.els[i as usize].alive {
+            if invalid == 0 || !self.els[i as usize].alive() {
                 continue;
             }
             if crate::audit::on() {
@@ -1368,13 +1405,14 @@ impl Tree {
             // pixels covers all of them even after the clip has changed (a clipping parent that
             // moved inside a layer's margin).
             e.painted = e.shown(e.local);
+            let promoted = e.promoted();
             self.stale_chunk(i, false);
             // Where it was and where it is, in the group and on the target it is drawn in now.
             // When those changed (a layer or a group made above it), where it showed before was
             // damaged at the change (`damage_under`).
             self.damage_grp(lg, tgt, old);
             self.damage_own(i);
-            if self.els[i as usize].promoted {
+            if promoted {
                 self.update_comp(i);
             }
         }
@@ -1386,26 +1424,35 @@ impl Tree {
     /// A promoted element's composite (its layer quad and shadow in the parent target): recompute
     /// its bounds and damage them there. Its layer is not touched.
     pub(super) fn update_comp(&mut self, i: u32) {
-        let e = &mut self.els[i as usize];
-        let mut cp = e.layer_dst();
-        if let Some(sh) = e.visual.shadow {
-            let shadow = if e.visual.plate.is_some() { plate_rect(e.visual.plate, e.prect, self.scale) } else { cp };
+        let e = &self.els[i as usize];
+        let hidden = e.hidden();
+        let shadow_opt = e.shadow();
+        let plate_opt = e.plate();
+        let pd = self.promoted.entry(i).or_default();
+        let mut cp = pd.layer_dst();
+        if let Some(sh) = shadow_opt {
+            let shadow = if plate_opt.is_some() { plate_rect(plate_opt, pd.prect, self.scale) } else { cp };
             cp = cp.union(
                 &shadow
                     .translate(0, (sh.dy * self.scale).round() as i32)
                     .inflate((sh.sigma * self.scale * 3.0).ceil() as i32 + 1),
             );
         }
-        e.comp_painted = if e.hidden { Rect::EMPTY } else { cp };
+        pd.comp_painted = if hidden { Rect::EMPTY } else { cp };
         self.stale_chunk(i, true);
         self.damage_comp(i);
     }
 
     fn stale_chunk(&mut self, i: u32, comp: bool) {
-        let e = &self.els[i as usize];
-        let (l, at) = if comp { (e.comp_list, e.comp_slot) } else { (e.slot_list, e.slot) };
+        let (l, at, content) = if comp {
+            let pd = self.promoted_of(i);
+            (pd.comp_list, pd.comp_slot, None)
+        } else {
+            let e = &self.els[i as usize];
+            let content = self.groups.get(&i).map(|gd| (gd.gslot_list, gd.gslot));
+            (e.slot_list, e.slot, content)
+        };
         // A group's content item stands right after its own (it may start the next leaf).
-        let content = (!comp).then_some((e.gslot_list, e.gslot));
         self.stale_at(l, at, false);
         if let Some((gl, ga)) = content {
             self.stale_at(gl, ga, false);
@@ -1423,19 +1470,27 @@ impl Tree {
                 break;
             }
             let already_leaf = list.leaf_dirty[leaf];
-            let already_hit = !hit_changed || list.hit_dirty;
+            let already_hit = !hit_changed || matches!(list.bvh, BvhDirty::Partial { hit: true } | BvhDirty::Full);
             if already_leaf && already_hit {
                 break;
             }
             if !already_leaf {
                 list.leaf_dirty[leaf] = true;
-                if !list.full_rebuild {
-                    list.dirty_leaves.push(leaf as u32);
+                match &mut list.bvh {
+                    BvhDirty::Clean => {
+                        list.dirty_leaves.push(leaf as u32);
+                        list.bvh = BvhDirty::Partial { hit: hit_changed };
+                    }
+                    BvhDirty::Partial { hit } => {
+                        list.dirty_leaves.push(leaf as u32);
+                        *hit |= hit_changed;
+                    }
+                    BvhDirty::Full => {}
                 }
-                list.dirty = true;
-            }
-            if hit_changed {
-                list.hit_dirty = true;
+            } else if hit_changed {
+                if let BvhDirty::Partial { hit } = &mut list.bvh {
+                    *hit = true;
+                }
             }
             if list.parent_list == NONE {
                 break;
@@ -1457,62 +1512,55 @@ impl Tree {
         if li >= self.n_lists {
             return BvhBounds::default();
         }
-        if !self.lists[li].dirty {
+        if matches!(self.lists[li].bvh, BvhDirty::Clean) {
             return self.lists[li].root;
         }
         let n_leaves = self.lists[li].leaves.len();
         if n_leaves == 0 {
             let l = &mut self.lists[li];
             l.root = BvhBounds::default();
-            l.dirty = false;
-            l.hit_dirty = false;
-            l.full_rebuild = false;
+            l.bvh = BvhDirty::Clean;
             l.dirty_leaves.clear();
             return BvhBounds::default();
         }
-        let full = self.lists[li].full_rebuild || self.lists[li].dirty_leaves.len() * 4 >= n_leaves;
+        let full = matches!(self.lists[li].bvh, BvhDirty::Full) || self.lists[li].dirty_leaves.len() * 4 >= n_leaves;
         if full {
-            self.lists[li].full_rebuild = false;
+            self.lists[li].bvh = BvhDirty::Partial { hit: true };
             self.lists[li].dirty_leaves.clear();
             for leaf in 0..n_leaves {
                 if self.lists[li].leaf_dirty[leaf] {
                     let b = self.compute_leaf_bounds(li, leaf);
                     let l = &mut self.lists[li];
-                    l.leaves[leaf] = b;
+                    l.leaves.set(leaf, b);
                     l.leaf_dirty[leaf] = false;
                 }
             }
             let l = &mut self.lists[li];
             if l.n_levels == 0 {
-                l.root = l.leaves[0];
+                l.root = l.leaves.get(0);
             } else {
-                for (p, slot) in l.levels[0].iter_mut().enumerate() {
+                let dst0 = &mut l.levels[0];
+                for p in 0..dst0.len() {
                     let start = p * BVH_B;
                     let end = (start + BVH_B).min(n_leaves);
-                    let mut acc = l.leaves[start];
-                    for b in &l.leaves[(start + 1)..end] {
-                        acc.union_in_place(b);
-                    }
-                    *slot = acc;
+                    let acc = l.leaves.union_range(start, end);
+                    dst0.set(p, acc);
                 }
                 for lv in 1..l.n_levels {
                     let (prev, rest) = l.levels.split_at_mut(lv);
                     let prev = &prev[lv - 1];
                     let prev_len = prev.len();
-                    for (p, slot) in rest[0].iter_mut().enumerate() {
+                    let dst = &mut rest[0];
+                    for p in 0..dst.len() {
                         let start = p * BVH_B;
                         let end = (start + BVH_B).min(prev_len);
-                        let mut acc = prev[start];
-                        for b in &prev[(start + 1)..end] {
-                            acc.union_in_place(b);
-                        }
-                        *slot = acc;
+                        let acc = prev.union_range(start, end);
+                        dst.set(p, acc);
                     }
                 }
-                l.root = l.levels[l.n_levels - 1][0];
+                l.root = l.levels[l.n_levels - 1].get(0);
             }
-            l.dirty = false;
-            l.hit_dirty = false;
+            l.bvh = BvhDirty::Clean;
             return l.root;
         }
 
@@ -1521,12 +1569,12 @@ impl Tree {
             let leaf = leaf_u32 as usize;
             let b = self.compute_leaf_bounds(li, leaf);
             let l = &mut self.lists[li];
-            l.leaves[leaf] = b;
+            l.leaves.set(leaf, b);
             l.leaf_dirty[leaf] = false;
         }
         let l = &mut self.lists[li];
         if l.n_levels == 0 {
-            l.root = l.leaves[0];
+            l.root = l.leaves.get(0);
         } else {
             let mut cur_len = n_leaves;
             for lv in 0..l.n_levels {
@@ -1544,11 +1592,8 @@ impl Tree {
                         let p = p_u32 as usize;
                         let start = p * BVH_B;
                         let end = (start + BVH_B).min(cur_len);
-                        let mut acc = leaves[start];
-                        for b in &leaves[(start + 1)..end] {
-                            acc.union_in_place(b);
-                        }
-                        dst[p] = acc;
+                        let acc = leaves.union_range(start, end);
+                        dst.set(p, acc);
                     }
                 } else {
                     let (prev, rest) = l.levels.split_at_mut(lv);
@@ -1558,21 +1603,17 @@ impl Tree {
                         let p = p_u32 as usize;
                         let start = p * BVH_B;
                         let end = (start + BVH_B).min(cur_len);
-                        let mut acc = prev[start];
-                        for b in &prev[(start + 1)..end] {
-                            acc.union_in_place(b);
-                        }
-                        dst[p] = acc;
+                        let acc = prev.union_range(start, end);
+                        dst.set(p, acc);
                     }
                 }
                 cur_len = l.levels[lv].len();
             }
-            l.root = l.levels[l.n_levels - 1][0];
+            l.root = l.levels[l.n_levels - 1].get(0);
         }
         dirty.clear();
         l.dirty_leaves = dirty;
-        l.dirty = false;
-        l.hit_dirty = false;
+        l.bvh = BvhDirty::Clean;
         l.root
     }
 
@@ -1592,12 +1633,12 @@ impl Tree {
         match it {
             Item::El(i) => {
                 let e = &self.els[i as usize];
-                if !e.alive {
+                if !e.alive() {
                     return BvhBounds::default();
                 }
                 let paint = e.painted;
-                let hit = if e.hidden { Rect::EMPTY } else { e.abs.intersect(&e.wclip) };
-                let pending = if e.text_pending && !e.hidden {
+                let hit = if e.hidden() { Rect::EMPTY } else { e.abs.intersect(&e.wclip) };
+                let pending = if e.text_pending() && !e.hidden() {
                     e.trect.inflate(e.text_margin).intersect(&e.tclip)
                 } else {
                     Rect::EMPTY
@@ -1606,32 +1647,32 @@ impl Tree {
             }
             Item::Layer(i) => {
                 let e = &self.els[i as usize];
-                if !e.alive || e.hidden {
+                if !e.alive() || e.hidden() {
                     return BvhBounds::default();
                 }
                 let child = self.ensure_bounds(i);
-                let e = &self.els[i as usize];
-                BvhBounds { paint: e.comp_painted, hit: child.hit, pending: Rect::EMPTY }
+                let pd = self.promoted_of(i);
+                BvhBounds { paint: pd.comp_painted, hit: child.hit, pending: Rect::EMPTY }
             }
             Item::Group(g) => {
                 let e = &self.els[g as usize];
-                if !e.alive || e.hidden {
+                if !e.alive() || e.hidden() {
                     return BvhBounds::default();
                 }
                 let child = self.ensure_bounds(g);
-                let e = &self.els[g as usize];
-                let (dx, dy) = e.goff;
+                let gd = self.group_of(g);
+                let (dx, dy) = gd.goff;
                 let paint = if child.paint.is_empty() {
                     Rect::EMPTY
                 } else {
-                    child.paint.translate(dx, dy).intersect(&e.gclip)
+                    child.paint.translate(dx, dy).intersect(&gd.gclip)
                 };
                 let hit =
-                    if child.hit.is_empty() { Rect::EMPTY } else { child.hit.translate(dx, dy).intersect(&e.gwclip) };
+                    if child.hit.is_empty() { Rect::EMPTY } else { child.hit.translate(dx, dy).intersect(&gd.gwclip) };
                 let pending = if child.pending.is_empty() {
                     Rect::EMPTY
                 } else {
-                    child.pending.translate(dx, dy).intersect(&e.gclip)
+                    child.pending.translate(dx, dy).intersect(&gd.gclip)
                 };
                 BvhBounds { paint, hit, pending }
             }
@@ -1643,7 +1684,8 @@ impl Tree {
     fn group_moved(&mut self, g: u32, old_off: (i32, i32), old_clip: Rect) {
         let b = self.ensure_bounds(g).paint;
         let e = &self.els[g as usize];
-        let (lg, tgt, off, clip, gl, ga) = (e.lgrp, e.tgt, e.goff, e.gclip, e.gslot_list, e.gslot);
+        let gd = self.group_of(g);
+        let (lg, tgt, off, clip, gl, ga) = (e.lgrp, e.tgt, gd.goff, gd.gclip, gd.gslot_list, gd.gslot);
         if !b.is_empty() {
             self.damage_grp(lg, tgt, b.translate(old_off.0, old_off.1).intersect(&old_clip));
             self.damage_grp(lg, tgt, b.translate(off.0, off.1).intersect(&clip));
@@ -1655,7 +1697,7 @@ impl Tree {
     /// Records the deferred text in group `g`'s content that its clip now shows, using the 4-ary
     /// `pending` BVH: O(1) when no text is deferred, O(log N + k) otherwise.
     fn reveal_text(&mut self, g: u32) {
-        if self.els[g as usize].hidden {
+        if self.els[g as usize].hidden() {
             return;
         }
         let Some(li) = self.list_of(g) else { return };
@@ -1694,18 +1736,18 @@ impl Tree {
             if lv == 0 {
                 let start = idx * BVH_B;
                 let end = (start + BVH_B).min(list.leaves.len());
-                for (offset, b) in list.leaves[start..end].iter().enumerate() {
-                    if b.pending.intersects(&vis) {
+                for (offset, b) in list.leaves.pending[start..end].iter().enumerate() {
+                    if b.intersects(&vis) {
                         self.reveal_leaf(list, start + offset, vis, out);
                     }
                 }
             } else {
                 let child_lv = lv - 1;
-                let child_nodes = &list.levels[child_lv];
+                let child_pending = &list.levels[child_lv].pending;
                 let start = idx * BVH_B;
-                let end = (start + BVH_B).min(child_nodes.len());
-                for (c, node) in child_nodes[start..end].iter().enumerate().rev() {
-                    if node.pending.intersects(&vis) && sp < stack.len() {
+                let end = (start + BVH_B).min(child_pending.len());
+                for (c, b) in child_pending[start..end].iter().enumerate().rev() {
+                    if b.intersects(&vis) && sp < stack.len() {
                         stack[sp] = (child_lv, start + c);
                         sp += 1;
                     }
@@ -1721,7 +1763,7 @@ impl Tree {
             match it {
                 Item::El(i) => {
                     let e = &self.els[i as usize];
-                    if e.alive && e.text_pending && !e.hidden {
+                    if e.alive() && e.text_pending() && !e.hidden() {
                         let clip = e.tclip.intersect(&vis);
                         if e.trect.inflate(e.text_margin).intersects(&clip) {
                             out.push(i);
@@ -1730,10 +1772,11 @@ impl Tree {
                 }
                 Item::Group(h) => {
                     let e = &self.els[h as usize];
-                    if !e.alive || e.hidden {
+                    if !e.alive() || e.hidden() {
                         continue;
                     }
-                    let hvis = vis.intersect(&e.gclip).translate(-e.goff.0, -e.goff.1);
+                    let gd = self.group_of(h);
+                    let hvis = vis.intersect(&gd.gclip).translate(-gd.goff.0, -gd.goff.1);
                     if !hvis.is_empty() {
                         if let Some(child_li) = self.list_of(h) {
                             self.reveal_collect(child_li, hvis, out);
@@ -1778,19 +1821,19 @@ impl Tree {
             if lv == 0 {
                 let start = idx * BVH_B;
                 let end = (start + BVH_B).min(list.leaves.len());
-                for (offset, b) in list.leaves[start..end].iter().enumerate() {
-                    if b.paint.intersects(&region) {
+                for (offset, b) in list.leaves.paint[start..end].iter().enumerate() {
+                    if b.intersects(&region) {
                         self.collect_leaf(list, start + offset, region, out);
                     }
                 }
             } else {
                 let child_lv = lv - 1;
-                let child_nodes = &list.levels[child_lv];
+                let child_paint = &list.levels[child_lv].paint;
                 let start = idx * BVH_B;
-                let end = (start + BVH_B).min(child_nodes.len());
+                let end = (start + BVH_B).min(child_paint.len());
                 // Push reversed so LIFO pop visits left-to-right (exact painter order).
-                for (c, node) in child_nodes[start..end].iter().enumerate().rev() {
-                    if node.paint.intersects(&region) && sp < stack.len() {
+                for (c, b) in child_paint[start..end].iter().enumerate().rev() {
+                    if b.intersects(&region) && sp < stack.len() {
                         stack[sp] = (child_lv, start + c);
                         sp += 1;
                     }
@@ -1807,7 +1850,7 @@ impl Tree {
             match it {
                 Item::El(i) => {
                     let e = &self.els[i as usize];
-                    if e.hidden || !e.painted.intersects(&region) {
+                    if e.hidden() || !e.painted.intersects(&region) {
                         continue;
                     }
                     let clip = e.tclip.intersect(&region);
@@ -1824,21 +1867,22 @@ impl Tree {
                 }
                 Item::Layer(i) => {
                     let e = &self.els[i as usize];
-                    if e.hidden || !e.comp_painted.intersects(&region) {
+                    let pd = self.promoted_of(i);
+                    if e.hidden() || !pd.comp_painted.intersects(&region) {
                         continue;
                     }
-                    let clip = e.pclip.intersect(&region);
-                    let plate = plate_rect(e.visual.plate, e.prect, s);
-                    under_plate(&e.visual, plate, e.visual.radius * s, s, e.popacity, |prim| {
+                    let clip = pd.pclip.intersect(&region);
+                    let plate = plate_rect(e.plate(), pd.prect, s);
+                    under_plate(e.visual_extra.as_deref(), plate, e.visual.radius * s, s, pd.popacity, |prim| {
                         out.push(Draw { prim, clip })
                     });
                     if self.layers.get(&i).is_some_and(|l| l.allocated) {
                         out.push(Draw {
                             prim: Prim::Layer {
-                                dst: e.layer_dst(),
+                                dst: pd.layer_dst(),
                                 layer: i,
                                 src: (0, 0),
-                                opacity: e.popacity,
+                                opacity: pd.popacity,
                                 fade: None,
                             },
                             clip,
@@ -1847,11 +1891,12 @@ impl Tree {
                 }
                 Item::Group(g) => {
                     let e = &self.els[g as usize];
-                    let r = region.intersect(&e.gclip);
-                    if e.hidden || r.is_empty() {
+                    let gd = self.group_of(g);
+                    let r = region.intersect(&gd.gclip);
+                    if e.hidden() || r.is_empty() {
                         continue;
                     }
-                    let (dx, dy) = e.goff;
+                    let (dx, dy) = gd.goff;
                     let k = out.len();
                     if let Some(child_li) = self.list_of(g) {
                         self.collect_list(child_li, r.translate(-dx, -dy), out);
@@ -1887,18 +1932,13 @@ impl Tree {
             roots.sort_unstable();
             roots.dedup();
             for &r in &roots {
-                if self.els[r as usize].alive {
+                if self.els[r as usize].alive() {
                     self.position(r);
                 }
             }
             roots.clear();
             roots.append(&mut self.pos_dirty);
             self.pos_dirty = roots;
-        }
-        if self.structure {
-            self.rebuild_lists();
-            let r = self.root.idx;
-            self.position(r);
         }
 
         self.stats.us_layout = us(t_start);
@@ -1911,7 +1951,7 @@ impl Tree {
         // glyphs from them points at cleared tiles. Paint those again, in this same frame. A
         // page used this frame is never evicted, so this settles.
         for _ in 0..4 {
-            if !self.text.reset && !self.text.has_stale() && !self.text.slug.has_reset() {
+            if !self.text.reset && !self.text.has_stale() && !self.text.slug.as_ref().is_some_and(|s| s.has_reset()) {
                 break;
             }
             self.paint();
@@ -1966,8 +2006,10 @@ impl Tree {
             be.upload_atlas(r, &self.text.atlas, crate::text::ATLAS);
             self.stats.atlas_px += r.area();
         }
-        if let Some((y0, y1)) = self.text.slug.take_dirty() {
-            be.upload_slug(y0, y1, self.text.slug.data(), crate::render::slug::SLUG_TEX_W);
+        if let Some(slug) = &mut self.text.slug {
+            if let Some((y0, y1)) = slug.take_dirty() {
+                be.upload_slug(y0, y1, slug.data(), crate::render::slug::SLUG_TEX_W);
+            }
         }
         // Layers, innermost first.
         let mut scratch = std::mem::take(&mut self.scratch);
@@ -1978,7 +2020,7 @@ impl Tree {
             // and what it would draw is drawn whole when it shows (its damage is kept). A
             // resize no longer repaints the pages behind the one shown, the closed menus, the
             // toast.
-            if self.els[id as usize].hidden {
+            if self.els[id as usize].hidden() {
                 continue;
             }
             let Some(l) = self.layers.get_mut(&id) else { continue };
@@ -2001,9 +2043,9 @@ impl Tree {
                 self.stats.layer_px += r.area();
                 self.stats.draws += 1;
                 be.draw(Target::Layer(id), r, (0, 0), TRANSPARENT, &scratch);
-                let e = &self.els[id as usize];
-                let lr = e.layer_dst();
-                let (pt, pr, pc, cg) = (e.ptgt, r.translate(lr.x, lr.y).intersect(&lr), e.pclip, e.cgrp);
+                let pd = self.promoted_of(id);
+                let lr = pd.layer_dst();
+                let (pt, pr, pc, cg) = (pd.ptgt, r.translate(lr.x, lr.y).intersect(&lr), pd.pclip, pd.cgrp);
                 self.damage_grp(cg, pt, pr.intersect(&pc));
             }
         }
@@ -2077,10 +2119,10 @@ impl Tree {
     /// `r` (unclipped) and `c` (a clip) from group `g`'s content space into its target's.
     fn out_of_groups(&self, mut g: u32, mut r: Rect, mut c: Rect) -> (Rect, Rect) {
         while g != NONE {
-            let e = &self.els[g as usize];
-            r = r.translate(e.goff.0, e.goff.1);
-            c = c.translate(e.goff.0, e.goff.1).intersect(&e.gclip);
-            g = e.lgrp;
+            let gd = self.group_of(g);
+            r = r.translate(gd.goff.0, gd.goff.1);
+            c = c.translate(gd.goff.0, gd.goff.1).intersect(&gd.gclip);
+            g = self.els[g as usize].lgrp;
         }
         (r, c)
     }
@@ -2091,23 +2133,25 @@ impl Tree {
     fn widen_for_materials(&self, dmg: &mut Vec<Rect>, win: Rect, reach: &mut Vec<Rect>) {
         let s = self.scale;
         reach.clear();
-        reach.extend(
-            self.materials
-                .iter()
-                .map(|&i| &self.els[i as usize])
-                .filter(|e| e.alive && !e.hidden && e.visual.material.is_some() && e.visual.visible)
-                .filter_map(|e| {
-                    let m = e.visual.material?;
-                    // The unclipped rect: the material samples around all of it.
-                    let (tgt, r, c, g) =
-                        if e.promoted { (e.ptgt, e.prect, e.pclip, e.cgrp) } else { (e.tgt, e.trect, e.tclip, e.lgrp) };
-                    let r = plate_rect(e.visual.plate, r, s);
-                    // Out of offset groups, into the target's pixels.
-                    let (r, c) = self.out_of_groups(g, r, c);
-                    (tgt == 0 && !r.intersect(&c).is_empty())
-                        .then(|| r.inflate(crate::render::primitive::kawase(m.sigma * s).1).intersect(&win))
-                }),
-        );
+        reach.extend(self.materials.iter().filter_map(|&i| {
+            let e = &self.els[i as usize];
+            if !e.alive() || e.hidden() || !e.vis_visible() {
+                return None;
+            }
+            let m = e.material()?;
+            // The unclipped rect: the material samples around all of it.
+            let (tgt, r, c, g) = if e.promoted() {
+                let pd = self.promoted_of(i);
+                (pd.ptgt, pd.prect, pd.pclip, pd.cgrp)
+            } else {
+                (e.tgt, e.trect, e.tclip, e.lgrp)
+            };
+            let r = plate_rect(e.plate(), r, s);
+            // Out of offset groups, into the target's pixels.
+            let (r, c) = self.out_of_groups(g, r, c);
+            (tgt == 0 && !r.intersect(&c).is_empty())
+                .then(|| r.inflate(crate::render::primitive::kawase(m.sigma * s).1).intersect(&win))
+        }));
         if reach.is_empty() {
             return;
         }
@@ -2135,7 +2179,7 @@ impl Tree {
         self.resized = true;
         self.damage_window();
         for i in 0..self.els.len() as u32 {
-            if self.els[i as usize].alive {
+            if self.els[i as usize].alive() {
                 self.flag(i, PAINT);
             }
         }
@@ -2151,12 +2195,20 @@ impl Tree {
 /// What stands under an element's plate: its material's backdrop first (it samples what is
 /// behind), then its shadow, cut out under the plate when there is a material (a shadow drawn
 /// before would be blurred into the glass). `opacity`: a layer's, where it is composited.
-fn under_plate(v: &Visual, plate: Rect, radius: f32, s: f32, opacity: f32, mut push: impl FnMut(Prim)) {
-    if let Some(m) = v.material {
+fn under_plate(
+    extra: Option<&VisualExtra>,
+    plate: Rect,
+    radius: f32,
+    s: f32,
+    opacity: f32,
+    mut push: impl FnMut(Prim),
+) {
+    let Some(x) = extra else { return };
+    if let Some(m) = x.material {
         let (levels, extent) = crate::render::primitive::kawase(m.sigma * s);
         push(Prim::Backdrop { rect: plate, radius, levels, extent, tint: m.tint, lum: m.lum, opacity });
     }
-    if let Some(sh) = v.shadow {
+    if let Some(sh) = x.shadow {
         let mut color = sh.color;
         color[3] *= opacity;
         push(Prim::Shadow {
@@ -2164,7 +2216,7 @@ fn under_plate(v: &Visual, plate: Rect, radius: f32, s: f32, opacity: f32, mut p
             radius,
             sigma: sh.sigma * s,
             color,
-            cut: v.material.map(|_| plate),
+            cut: x.material.map(|_| plate),
         });
     }
 }

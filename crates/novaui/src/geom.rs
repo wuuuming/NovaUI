@@ -97,30 +97,55 @@ pub fn with_alpha(c: Color, k: f32) -> Color {
     [c[0], c[1], c[2], c[3] * k]
 }
 
+const DAMAGE_CAP: usize = 8;
+
 /// Damage list: rectangles merged while the union costs at most 1.3× the parts, at most 8 kept.
-#[derive(Default, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Damage {
-    pub rects: Vec<Rect>,
+    rects: [Rect; DAMAGE_CAP],
+    len: u8,
+}
+
+impl Default for Damage {
+    fn default() -> Self {
+        Damage { rects: [Rect::EMPTY; DAMAGE_CAP], len: 0 }
+    }
 }
 
 impl Damage {
+    pub fn as_slice(&self) -> &[Rect] {
+        &self.rects[..self.len as usize]
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
     pub fn add(&mut self, r: Rect) {
         if r.is_empty() {
             return;
         }
-        if self.rects.iter().any(|q| q.intersect(&r) == r) {
+        let n = self.len as usize;
+        if self.rects[..n].iter().any(|q| q.intersect(&r) == r) {
             return;
         }
-        self.rects.retain(|q| r.intersect(q) != *q);
-        self.rects.push(r);
+        let mut w = 0;
+        for i in 0..n {
+            if r.intersect(&self.rects[i]) != self.rects[i] {
+                self.rects[w] = self.rects[i];
+                w += 1;
+            }
+        }
+        let mut buf = [Rect::EMPTY; DAMAGE_CAP + 1];
+        buf[..w].copy_from_slice(&self.rects[..w]);
+        buf[w] = r;
+        let mut count = w + 1;
         loop {
             let mut best: Option<(usize, usize, i64)> = None;
-            for i in 0..self.rects.len() {
-                for j in i + 1..self.rects.len() {
-                    let (a, b) = (self.rects[i], self.rects[j]);
+            for i in 0..count {
+                for j in i + 1..count {
+                    let (a, b) = (buf[i], buf[j]);
                     let u = a.union(&b).area() as i64;
                     let cost = u - a.area() as i64 - b.area() as i64;
-                    let ok = (u as f64) <= 1.3 * (a.area() + b.area()) as f64 || self.rects.len() > 8;
+                    let ok = (u as f64) <= 1.3 * (a.area() + b.area()) as f64 || count > DAMAGE_CAP;
                     if ok && best.is_none_or(|(_, _, c)| cost < c) {
                         best = Some((i, j, cost));
                     }
@@ -128,24 +153,29 @@ impl Damage {
             }
             match best {
                 Some((i, j, _)) => {
-                    let u = self.rects[i].union(&self.rects[j]);
-                    self.rects.swap_remove(j);
-                    self.rects[i] = u;
+                    buf[i] = buf[i].union(&buf[j]);
+                    count -= 1;
+                    buf[j] = buf[count];
                 }
                 None => break,
             }
         }
+        self.rects.copy_from_slice(&buf[..DAMAGE_CAP]);
+        self.len = count as u8;
     }
     pub fn take(&mut self) -> Vec<Rect> {
-        std::mem::take(&mut self.rects)
+        let out = self.as_slice().to_vec();
+        self.len = 0;
+        out
     }
     /// Takes the rects into `out` (cleared first), keeping `out`'s storage for the next ones.
     pub fn take_into(&mut self, out: &mut Vec<Rect>) {
         out.clear();
-        std::mem::swap(&mut self.rects, out);
+        out.extend_from_slice(self.as_slice());
+        self.len = 0;
     }
     pub fn is_empty(&self) -> bool {
-        self.rects.is_empty()
+        self.len == 0
     }
 }
 

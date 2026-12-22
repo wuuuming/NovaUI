@@ -500,12 +500,35 @@ impl VirtualList {
         &mut self,
         ui: &mut Ui,
         count: usize,
-        mut make: impl FnMut(&mut Ui) -> Id,
-        mut fill: impl FnMut(&mut Ui, Id, usize),
+        make: impl FnMut(&mut Ui) -> Id,
+        fill: impl FnMut(&mut Ui, Id, usize),
     ) -> bool {
         self.heights = None;
         // The viewport's own geometry first (its rows do not affect it).
         ui.tree.resolve_layout();
+        self.sync_inner(ui, count, make, fill)
+    }
+
+    /// Like [`Self::sync`], but skips the leading `ui.tree.resolve_layout()` call.
+    /// Intended for callers running after layout is already resolved (e.g. `after_layout`).
+    pub fn sync_laid_out(
+        &mut self,
+        ui: &mut Ui,
+        count: usize,
+        make: impl FnMut(&mut Ui) -> Id,
+        fill: impl FnMut(&mut Ui, Id, usize),
+    ) -> bool {
+        self.heights = None;
+        self.sync_inner(ui, count, make, fill)
+    }
+
+    fn sync_inner(
+        &mut self,
+        ui: &mut Ui,
+        count: usize,
+        mut make: impl FnMut(&mut Ui) -> Id,
+        mut fill: impl FnMut(&mut Ui, Id, usize),
+    ) -> bool {
         let (_, raw_h) = ui.tree.size(self.viewport);
         let h = if raw_h.is_finite() { raw_h.max(0.0) } else { 0.0 };
         if count != self.count {

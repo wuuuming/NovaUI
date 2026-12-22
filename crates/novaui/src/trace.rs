@@ -146,11 +146,20 @@ pub(crate) struct Trace {
     pending_since: Option<Instant>,
 }
 
+/// At most one window in a process owns the file named by `NOVAUI_TRACE`.
+static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Trace {
     /// The trace asked for by `NOVAUI_TRACE`, if any.
     pub(crate) fn from_env() -> Option<Box<Trace>> {
         let path = std::env::var_os("NOVAUI_TRACE")?;
-        let file = std::fs::File::create(path).ok()?;
+        if ACTIVE.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let Ok(file) = std::fs::File::create(path) else {
+            ACTIVE.store(false, Ordering::Release);
+            return None;
+        };
         let now = Instant::now();
         Some(Box::new(Trace {
             out: std::io::BufWriter::new(file),
@@ -393,6 +402,7 @@ fn short(file: &str) -> &str {
 impl Drop for Trace {
     fn drop(&mut self) {
         let _ = self.out.flush();
+        ACTIVE.store(false, Ordering::Release);
     }
 }
 

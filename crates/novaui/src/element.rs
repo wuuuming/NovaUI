@@ -14,7 +14,9 @@ use crate::geom::*;
 use crate::render::primitive::*;
 use crate::style::*;
 use crate::text::Text;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 use std::sync::atomic::Ordering;
 use taffy::{AvailableSpace, NodeId, TaffyTree};
 
@@ -78,121 +80,372 @@ pub struct FrameStats {
     pub us_present: u64,
 }
 
-pub struct El {
-    gen: u32,
-    alive: bool,
-    parent: Option<u32>,
-    children: Vec<u32>,
-    node: NodeId,
-    layout: Layout,
-    visual: Visual,
-    content: Content,
-    tag: u64,
-    /// What a text's units are cut from (`.nui` `units`, `timing`, `time`); the doc turns it
-    /// into `Visual::units`.
-    unit_src: Option<Box<crate::style::UnitSrc>>,
-    // interaction state
-    hovered: bool,
-    focused: bool,
-    pressed: bool,
-    lit: bool,
-    disabled: bool,
-    off: bool,
-    hover_events: bool,
-    press_events: bool,
-    wheel_events: bool,
-    scroll_events: bool,
-    drag_events: bool,
-    touch_drag: TouchDrag,
-    editable: bool,
-    /// It has the keyboard focus and the focus came from the keyboard (or an assistive client):
-    /// the focus visual is drawn around it.
-    ring: bool,
-    action: Option<crate::app::Action>,
-    /// What it is to the keyboard and to assistive clients, where written (`set_semantics`).
-    semantics: Option<Box<crate::semantics::Semantics>>,
-    promoted: bool,
-    translate: (f32, f32),
-    scroll: (f32, f32),
-    /// An offset group (`set_translate` / `set_scroll` on an element with children): its
-    /// descendants keep positions, clips and draw lists as if it had not moved, in a list of
-    /// their own, and `goff` is added when they are drawn, damaged and hit. Moving it then costs
-    /// one element, not its subtree (`runtime.md`, "Frame cost follows change").
-    group: bool,
-    // computed
-    /// The positioning context this element hands its children.
-    kid: Ctx,
-    size: (f32, f32),
-    /// Parent-relative layout location `(location.x, location.y)` from the parent's last layout.
-    lay_loc: (f32, f32),
-    /// True while Taffy's `unrounded_layout.location` was zeroed by a subtree layout rooted here;
-    /// positioning reads `lay_loc` until an ancestor layout refreshes it.
-    loc_override: bool,
-    /// True while this slot is listed in `Tree::sub_loc_nodes` (kept across slot reuse).
-    loc_tracked: bool,
-    /// Outer dimensions are determined independently of descendants (resolved top-down).
-    definite_w: bool,
-    definite_h: bool,
-    /// This element or an ancestor participates in `AlignItems::Baseline` alignment.
-    in_baseline: bool,
-    /// This container may have shrunk a flow child along its main axis during layout.
-    may_shrink_main: bool,
-    abs: Rect,
-    wclip: Rect,
-    tgt: u32,
-    trect: Rect,
-    tclip: Rect,
+/// Packed boolean and small-enum element flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ElFlags(u32);
+
+const F_ALIVE: u32 = 1 << 0;
+const F_HOVERED: u32 = 1 << 1;
+const F_FOCUSED: u32 = 1 << 2;
+const F_PRESSED: u32 = 1 << 3;
+const F_LIT: u32 = 1 << 4;
+const F_DISABLED: u32 = 1 << 5;
+const F_OFF: u32 = 1 << 6;
+const F_HOVER_EVENTS: u32 = 1 << 7;
+const F_PRESS_EVENTS: u32 = 1 << 8;
+const F_WHEEL_EVENTS: u32 = 1 << 9;
+const F_SCROLL_EVENTS: u32 = 1 << 10;
+const F_DRAG_EVENTS: u32 = 1 << 11;
+const F_TOUCH_DRAG_SHIFT: u32 = 12;
+const F_TOUCH_DRAG_MASK: u32 = 0b11 << F_TOUCH_DRAG_SHIFT;
+const F_EDITABLE: u32 = 1 << 14;
+const F_RING: u32 = 1 << 15;
+const F_PROMOTED: u32 = 1 << 16;
+const F_GROUP: u32 = 1 << 17;
+const F_LOC_OVERRIDE: u32 = 1 << 18;
+const F_LOC_TRACKED: u32 = 1 << 19;
+const F_DEF_W: u32 = 1 << 20;
+const F_DEF_H: u32 = 1 << 21;
+const F_IN_BASELINE: u32 = 1 << 22;
+const F_MAY_SHRINK_MAIN: u32 = 1 << 23;
+const F_HIDDEN: u32 = 1 << 24;
+const F_TEXT_PENDING: u32 = 1 << 25;
+const F_DRAWS_IMAGES: u32 = 1 << 26;
+const F_VIS_VISIBLE: u32 = 1 << 27;
+const F_VIS_HIT: u32 = 1 << 28;
+const F_VIS_CLIP: u32 = 1 << 29;
+const F_VIS_UNDERLINE_HOVER: u32 = 1 << 30;
+const F_HAS_STATE_BG: u32 = 1 << 31;
+
+impl ElFlags {
+    #[inline]
+    fn has(self, bit: u32) -> bool {
+        self.0 & bit != 0
+    }
+    #[inline]
+    fn set(&mut self, bit: u32, on: bool) {
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+    #[inline]
+    fn touch_drag(self) -> TouchDrag {
+        match (self.0 & F_TOUCH_DRAG_MASK) >> F_TOUCH_DRAG_SHIFT {
+            1 => TouchDrag::X,
+            2 => TouchDrag::None,
+            _ => TouchDrag::Now,
+        }
+    }
+    #[inline]
+    fn set_touch_drag(&mut self, d: TouchDrag) {
+        let bits = match d {
+            TouchDrag::Now => 0,
+            TouchDrag::X => 1,
+            TouchDrag::None => 2,
+        };
+        self.0 = (self.0 & !F_TOUCH_DRAG_MASK) | (bits << F_TOUCH_DRAG_SHIFT);
+    }
+}
+
+/// Hot visual fields stored inline on `El`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VisualHot {
+    bg: Option<Color>,
+    border_color: Color,
+    fg: Color,
+    border: f32,
+    radius: f32,
     opacity: f32,
-    hidden: bool,
-    // promoted: composite in the parent target
+    scale: f32,
+    scale_x: f32,
+    square: u8,
+    cursor: Cursor,
+}
+
+impl Default for VisualHot {
+    fn default() -> Self {
+        VisualHot {
+            bg: None,
+            border_color: TRANSPARENT,
+            fg: [1.0; 4],
+            border: 0.0,
+            radius: 0.0,
+            opacity: 1.0,
+            scale: 1.0,
+            scale_x: 1.0,
+            square: 0,
+            cursor: Cursor::Arrow,
+        }
+    }
+}
+
+/// Cold visual fields allocated lazily in `El::visual_extra` only when non-default.
+#[derive(Clone, Debug, PartialEq)]
+struct VisualExtra {
+    bg_hover: Option<Color>,
+    bg_press: Option<Color>,
+    bg_lit: Option<Color>,
+    bg_lit_press: Option<Color>,
+    bg_focus: Option<Color>,
+    border_focus: Option<Color>,
+    underline: Option<Color>,
+    underline_focus: Option<Color>,
+    plate: Option<[f32; 4]>,
+    shadow: Option<Shadow>,
+    material: Option<Material>,
+    fg_hover: Option<Color>,
+    fg_disabled: Option<Color>,
+    fg_off: Option<Color>,
+    sweep: Option<f32>,
+    sweep_fg: Color,
+    units: Option<std::rc::Rc<Units>>,
+    text_rotate: f32,
+    text_origin: [f32; 2],
+}
+
+impl Default for VisualExtra {
+    fn default() -> Self {
+        VisualExtra {
+            bg_hover: None,
+            bg_press: None,
+            bg_lit: None,
+            bg_lit_press: None,
+            bg_focus: None,
+            border_focus: None,
+            underline: None,
+            underline_focus: None,
+            plate: None,
+            shadow: None,
+            material: None,
+            fg_hover: None,
+            fg_disabled: None,
+            fg_off: None,
+            sweep: None,
+            sweep_fg: [1.0; 4],
+            units: None,
+            text_rotate: 0.0,
+            text_origin: [0.0; 2],
+        }
+    }
+}
+
+impl VisualExtra {
+    fn from_visual(v: &Visual) -> Option<Self> {
+        let x = VisualExtra {
+            bg_hover: v.bg_hover,
+            bg_press: v.bg_press,
+            bg_lit: v.bg_lit,
+            bg_lit_press: v.bg_lit_press,
+            bg_focus: v.bg_focus,
+            border_focus: v.border_focus,
+            underline: v.underline,
+            underline_focus: v.underline_focus,
+            plate: v.plate,
+            shadow: v.shadow,
+            material: v.material,
+            fg_hover: v.fg_hover,
+            fg_disabled: v.fg_disabled,
+            fg_off: v.fg_off,
+            sweep: v.sweep,
+            sweep_fg: v.sweep_fg,
+            units: v.units.clone(),
+            text_rotate: v.text_rotate,
+            text_origin: v.text_origin,
+        };
+        (!x.is_default()).then_some(x)
+    }
+
+    fn is_default(&self) -> bool {
+        self.bg_hover.is_none()
+            && self.bg_press.is_none()
+            && self.bg_lit.is_none()
+            && self.bg_lit_press.is_none()
+            && self.bg_focus.is_none()
+            && self.border_focus.is_none()
+            && self.underline.is_none()
+            && self.underline_focus.is_none()
+            && self.plate.is_none()
+            && self.shadow.is_none()
+            && self.material.is_none()
+            && self.fg_hover.is_none()
+            && self.fg_disabled.is_none()
+            && self.fg_off.is_none()
+            && self.sweep.is_none()
+            && self.sweep_fg == [1.0; 4]
+            && self.units.is_none()
+            && self.text_rotate == 0.0
+            && self.text_origin == [0.0; 2]
+    }
+}
+
+fn split_visual(v: Visual) -> (VisualHot, Option<Box<VisualExtra>>, u32) {
+    let hot = VisualHot {
+        bg: v.bg,
+        border_color: v.border_color,
+        fg: v.fg,
+        border: v.border,
+        radius: v.radius,
+        opacity: v.opacity,
+        scale: v.scale,
+        scale_x: v.scale_x,
+        square: v.square,
+        cursor: v.cursor,
+    };
+    let mut bits = 0u32;
+    if v.visible {
+        bits |= F_VIS_VISIBLE;
+    }
+    if v.hit {
+        bits |= F_VIS_HIT;
+    }
+    if v.clip {
+        bits |= F_VIS_CLIP;
+    }
+    if v.underline_hover {
+        bits |= F_VIS_UNDERLINE_HOVER;
+    }
+    if v.bg_hover.is_some() || v.bg_press.is_some() {
+        bits |= F_HAS_STATE_BG;
+    }
+    let extra = VisualExtra::from_visual(&v).map(Box::new);
+    (hot, extra, bits)
+}
+
+const VIS_FLAG_MASK: u32 = F_VIS_VISIBLE | F_VIS_HIT | F_VIS_CLIP | F_VIS_UNDERLINE_HOVER | F_HAS_STATE_BG;
+
+/// Cold positioning cache stored parallel to `Tree::els`.
+#[derive(Clone, Copy)]
+struct PosSlot {
+    kid: Ctx,
+    lay_loc: (f32, f32),
+    pkey: Option<PosKey>,
+}
+
+impl Default for PosSlot {
+    fn default() -> Self {
+        PosSlot { kid: NO_CTX, lay_loc: (0.0, 0.0), pkey: None }
+    }
+}
+
+/// Sparse state for promoted layer elements (`Tree::promoted`).
+#[derive(Clone, Copy)]
+struct PromotedData {
     ptgt: u32,
     prect: Rect,
     pclip: Rect,
     popacity: f32,
-    /// A layer's margin around the element (px): what its content paints past the element's box
-    /// (a hover plate reaching out, a child's shadow) stays in the texture. 0 when it clips.
     lpad: i32,
     comp_painted: Rect,
-    /// The innermost offset group above this element (`NONE`: none), across layers: what its
-    /// `abs` and `wclip` are relative to.
-    grp: u32,
-    /// The offset group whose list holds this element's own item, and (promoted) its composite
-    /// item (`NONE`: the target's list).
-    lgrp: u32,
     cgrp: u32,
-    /// A group's content offset (px) in its own list's space, and the clips around its content
-    /// there: `gclip` in its list's pixels, `gwclip` in its `grp` space (hit testing).
+    comp_slot: u32,
+    comp_list: u32,
+}
+
+impl Default for PromotedData {
+    fn default() -> Self {
+        PromotedData {
+            ptgt: 0,
+            prect: Rect::EMPTY,
+            pclip: Rect::HUGE,
+            popacity: 1.0,
+            lpad: 0,
+            comp_painted: Rect::EMPTY,
+            cgrp: NONE,
+            comp_slot: 0,
+            comp_list: u32::MAX,
+        }
+    }
+}
+
+impl PromotedData {
+    #[inline]
+    fn comp_shown(&self) -> Rect {
+        self.comp_painted.intersect(&self.pclip)
+    }
+    #[inline]
+    fn layer_dst(&self) -> Rect {
+        self.prect.inflate(self.lpad)
+    }
+}
+
+const DEFAULT_PROMOTED: PromotedData = PromotedData {
+    ptgt: 0,
+    prect: Rect::EMPTY,
+    pclip: Rect::HUGE,
+    popacity: 1.0,
+    lpad: 0,
+    comp_painted: Rect::EMPTY,
+    cgrp: NONE,
+    comp_slot: 0,
+    comp_list: u32::MAX,
+};
+
+/// Sparse state for offset group elements (`Tree::groups`).
+#[derive(Clone, Copy)]
+struct GroupData {
     goff: (i32, i32),
     gclip: Rect,
     gwclip: Rect,
-    /// Where a group's `Item::Group` sits (as `slot` / `slot_list` for its own item).
     gslot: u32,
     gslot_list: u32,
-    /// What the last positioning of this element read (its parent's context and its layout box);
-    /// `None` before the first. Unchanged, and off every layout-invalidating path, its subtree is
-    /// exactly as it was and positioning skips it.
-    pkey: Option<PosKey>,
-    /// The draw list this element owns (index into `Tree::lists`): the canvas's for the root, its
-    /// own for a layer or an offset group; `NONE` otherwise.
-    own: u32,
-    /// Where the element's own item and (promoted) its composite item sit in their draw lists.
-    slot: u32,
-    comp_slot: u32,
-    slot_list: u32,
-    comp_list: u32,
-    // display list
-    invalid: u8,
-    /// Text recording deferred outside the inherited clip. Not runnable work until position
-    /// changes; a move/clip change promotes it to PAINT before it can become visible again.
-    text_pending: bool,
-    /// Its content had an image when it was last recorded (`use_images`).
-    draws_images: bool,
-    text_margin: i32,
+}
+
+impl Default for GroupData {
+    fn default() -> Self {
+        GroupData { goff: (0, 0), gclip: Rect::EMPTY, gwclip: Rect::EMPTY, gslot: 0, gslot_list: NONE }
+    }
+}
+
+const DEFAULT_GROUP: GroupData =
+    GroupData { goff: (0, 0), gclip: Rect::EMPTY, gwclip: Rect::EMPTY, gslot: 0, gslot_list: NONE };
+
+pub struct El {
+    gen: u32,
+    /// Parent slot index (`NONE` for root or detached elements).
+    parent: u32,
+    node: NodeId,
+    children: Vec<u32>,
+    layout: Box<Layout>,
+    content: Box<Content>,
+    visual_extra: Option<Box<VisualExtra>>,
+    /// What a text's units are cut from (`.nui` `units`, `timing`, `time`); the doc turns it
+    /// into `Visual::units`.
+    unit_src: Option<Box<crate::style::UnitSrc>>,
+    action: Option<Box<crate::app::Action>>,
+    /// What it is to the keyboard and to assistive clients, where written (`set_semantics`).
+    semantics: Option<Box<crate::semantics::Semantics>>,
+    tag: u64,
     /// The glyph atlas pages its prims show (`text::page_mask`).
     pages: u64,
     /// Atlas page buckets (`Tree::page_els`) that currently list this slot index.
     page_tracked: u64,
     prims: Vec<Prim>,
+    visual: VisualHot,
+    flags: ElFlags,
+    invalid: u8,
+    tgt: u32,
+    opacity: f32,
+    /// The innermost offset group above this element (`NONE`: none), across layers: what its
+    /// `abs` and `wclip` are relative to.
+    grp: u32,
+    /// The offset group whose list holds this element's own item (`NONE`: the target's list).
+    lgrp: u32,
+    /// The draw list this element owns (index into `Tree::lists`): the canvas's for the root, its
+    /// own for a layer or an offset group; `NONE` otherwise.
+    own: u32,
+    /// Where the element's own item sits in its draw list.
+    slot: u32,
+    slot_list: u32,
+    text_margin: i32,
+    translate: (f32, f32),
+    scroll: (f32, f32),
+    size: (f32, f32),
+    abs: Rect,
+    wclip: Rect,
+    trect: Rect,
+    tclip: Rect,
     local: Rect,
     painted: Rect,
 }
@@ -200,11 +453,137 @@ pub struct El {
 /// Reading an element. Every write goes through a `Tree` setter, which knows what the change
 /// invalidates (layout, paint, a composite, the bindings that read units).
 impl El {
+    #[inline]
+    pub(crate) fn alive(&self) -> bool {
+        self.flags.has(F_ALIVE)
+    }
+    #[inline]
+    pub(crate) fn hidden(&self) -> bool {
+        self.flags.has(F_HIDDEN)
+    }
+    #[inline]
+    pub(crate) fn ring(&self) -> bool {
+        self.flags.has(F_RING)
+    }
+    #[inline]
+    pub(crate) fn group(&self) -> bool {
+        self.flags.has(F_GROUP)
+    }
+    #[inline]
+    pub(crate) fn text_pending(&self) -> bool {
+        self.flags.has(F_TEXT_PENDING)
+    }
+    #[inline]
+    pub(crate) fn draws_images(&self) -> bool {
+        self.flags.has(F_DRAWS_IMAGES)
+    }
+    #[inline]
+    pub(crate) fn loc_override(&self) -> bool {
+        self.flags.has(F_LOC_OVERRIDE)
+    }
+    #[inline]
+    pub(crate) fn loc_tracked(&self) -> bool {
+        self.flags.has(F_LOC_TRACKED)
+    }
+    #[inline]
+    pub(crate) fn definite_w(&self) -> bool {
+        self.flags.has(F_DEF_W)
+    }
+    #[inline]
+    pub(crate) fn definite_h(&self) -> bool {
+        self.flags.has(F_DEF_H)
+    }
+    #[inline]
+    pub(crate) fn in_baseline(&self) -> bool {
+        self.flags.has(F_IN_BASELINE)
+    }
+    #[inline]
+    pub(crate) fn may_shrink_main(&self) -> bool {
+        self.flags.has(F_MAY_SHRINK_MAIN)
+    }
+    #[inline]
+    pub(crate) fn vis_visible(&self) -> bool {
+        self.flags.has(F_VIS_VISIBLE)
+    }
+    #[inline]
+    pub(crate) fn vis_hit(&self) -> bool {
+        self.flags.has(F_VIS_HIT)
+    }
+    #[inline]
+    pub(crate) fn vis_clip(&self) -> bool {
+        self.flags.has(F_VIS_CLIP)
+    }
+    #[inline]
+    pub(crate) fn vis_underline_hover(&self) -> bool {
+        self.flags.has(F_VIS_UNDERLINE_HOVER)
+    }
+    #[inline]
+    pub(crate) fn has_material(&self) -> bool {
+        self.visual_extra.as_ref().is_some_and(|x| x.material.is_some())
+    }
+    #[inline]
+    pub(crate) fn material(&self) -> Option<Material> {
+        self.visual_extra.as_ref().and_then(|x| x.material)
+    }
+    #[inline]
+    pub(crate) fn shadow(&self) -> Option<Shadow> {
+        self.visual_extra.as_ref().and_then(|x| x.shadow)
+    }
+    #[inline]
+    pub(crate) fn plate(&self) -> Option<[f32; 4]> {
+        self.visual_extra.as_ref().and_then(|x| x.plate)
+    }
     pub fn layout(&self) -> &Layout {
         &self.layout
     }
-    pub fn visual(&self) -> &Visual {
-        &self.visual
+    /// Reconstructs the full `Visual` view from inline hot fields and optional cold storage.
+    pub fn visual(&self) -> Visual {
+        let h = &self.visual;
+        let x = self.visual_extra.as_deref();
+        Visual {
+            bg: h.bg,
+            bg_hover: x.and_then(|e| e.bg_hover),
+            bg_press: x.and_then(|e| e.bg_press),
+            bg_lit: x.and_then(|e| e.bg_lit),
+            bg_lit_press: x.and_then(|e| e.bg_lit_press),
+            bg_focus: x.and_then(|e| e.bg_focus),
+            border_focus: x.and_then(|e| e.border_focus),
+            underline: x.and_then(|e| e.underline),
+            underline_focus: x.and_then(|e| e.underline_focus),
+            border: h.border,
+            border_color: h.border_color,
+            radius: h.radius,
+            square: h.square,
+            plate: x.and_then(|e| e.plate),
+            shadow: x.and_then(|e| e.shadow),
+            material: x.and_then(|e| e.material),
+            fg: h.fg,
+            fg_hover: x.and_then(|e| e.fg_hover),
+            fg_disabled: x.and_then(|e| e.fg_disabled),
+            fg_off: x.and_then(|e| e.fg_off),
+            opacity: h.opacity,
+            clip: self.flags.has(F_VIS_CLIP),
+            cursor: h.cursor,
+            visible: self.flags.has(F_VIS_VISIBLE),
+            hit: self.flags.has(F_VIS_HIT),
+            scale: h.scale,
+            scale_x: h.scale_x,
+            underline_hover: self.flags.has(F_VIS_UNDERLINE_HOVER),
+            sweep: x.and_then(|e| e.sweep),
+            sweep_fg: x.map_or([1.0; 4], |e| e.sweep_fg),
+            units: x.and_then(|e| e.units.clone()),
+            text_rotate: x.map_or(0.0, |e| e.text_rotate),
+            text_origin: x.map_or([0.0; 2], |e| e.text_origin),
+        }
+    }
+    fn apply_visual(&mut self, v: Visual) {
+        let (hot, extra, bits) = split_visual(v);
+        self.visual = hot;
+        self.flags.0 = (self.flags.0 & !VIS_FLAG_MASK) | bits;
+        match (self.visual_extra.as_mut(), extra) {
+            (Some(slot), Some(new)) => **slot = *new,
+            (_, next) => self.visual_extra = next,
+        }
     }
     pub fn content(&self) -> &Content {
         &self.content
@@ -218,7 +597,7 @@ impl El {
         self.unit_src.as_deref()
     }
     pub fn action(&self) -> Option<&crate::app::Action> {
-        self.action.as_ref()
+        self.action.as_deref()
     }
     /// What is written of its semantics (`Tree::set_semantics`).
     pub fn semantics(&self) -> Option<&crate::semantics::Semantics> {
@@ -229,48 +608,48 @@ impl El {
         self.semantics.as_ref().and_then(|s| s.role)
     }
     pub fn hovered(&self) -> bool {
-        self.hovered
+        self.flags.has(F_HOVERED)
     }
     pub fn focused(&self) -> bool {
-        self.focused
+        self.flags.has(F_FOCUSED)
     }
     pub fn pressed(&self) -> bool {
-        self.pressed
+        self.flags.has(F_PRESSED)
     }
     pub fn lit(&self) -> bool {
-        self.lit
+        self.flags.has(F_LIT)
     }
     pub fn disabled(&self) -> bool {
-        self.disabled
+        self.flags.has(F_DISABLED)
     }
     pub fn off(&self) -> bool {
-        self.off
+        self.flags.has(F_OFF)
     }
     pub fn hover_events(&self) -> bool {
-        self.hover_events
+        self.flags.has(F_HOVER_EVENTS)
     }
     pub fn press_events(&self) -> bool {
-        self.press_events
+        self.flags.has(F_PRESS_EVENTS)
     }
     pub fn wheel_events(&self) -> bool {
-        self.wheel_events
+        self.flags.has(F_WHEEL_EVENTS)
     }
     pub fn drag_events(&self) -> bool {
-        self.drag_events
+        self.flags.has(F_DRAG_EVENTS)
     }
     /// A finger moved over it or its content pans it (`Event::Scroll`).
     pub fn scroll_events(&self) -> bool {
-        self.scroll_events
+        self.flags.has(F_SCROLL_EVENTS)
     }
     /// How a finger drags it, when it hears drags.
     pub fn touch_drag(&self) -> TouchDrag {
-        self.touch_drag
+        self.flags.touch_drag()
     }
     pub fn editable(&self) -> bool {
-        self.editable
+        self.flags.has(F_EDITABLE)
     }
     pub fn promoted(&self) -> bool {
-        self.promoted
+        self.flags.has(F_PROMOTED)
     }
     /// The offset `Tree::set_translate` gave it (dips).
     pub fn translate(&self) -> (f32, f32) {
@@ -398,22 +777,83 @@ impl BvhBounds {
     }
 }
 
+/// Whether a draw list's BVH needs refitting or a full rebuild.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BvhDirty {
+    #[default]
+    Clean,
+    Partial {
+        hit: bool,
+    },
+    Full,
+}
+
+/// SoA storage for a BVH level: `paint`, `hit`, and `pending` sit in separate tight arrays so
+/// single-purpose traversals load only the bounds they test.
+#[derive(Default)]
+struct BvhLevel {
+    paint: Vec<Rect>,
+    hit: Vec<Rect>,
+    pending: Vec<Rect>,
+}
+
+impl BvhLevel {
+    #[inline]
+    fn len(&self) -> usize {
+        self.paint.len()
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.paint.is_empty()
+    }
+    fn clear(&mut self) {
+        self.paint.clear();
+        self.hit.clear();
+        self.pending.clear();
+    }
+    fn resize(&mut self, n: usize) {
+        self.paint.resize(n, Rect::EMPTY);
+        self.hit.resize(n, Rect::EMPTY);
+        self.pending.resize(n, Rect::EMPTY);
+    }
+    #[inline]
+    fn set(&mut self, i: usize, b: BvhBounds) {
+        self.paint[i] = b.paint;
+        self.hit[i] = b.hit;
+        self.pending[i] = b.pending;
+    }
+    #[inline]
+    fn get(&self, i: usize) -> BvhBounds {
+        BvhBounds { paint: self.paint[i], hit: self.hit[i], pending: self.pending[i] }
+    }
+    #[inline]
+    fn union_range(&self, start: usize, end: usize) -> BvhBounds {
+        let mut paint = self.paint[start];
+        let mut hit = self.hit[start];
+        let mut pending = self.pending[start];
+        for j in (start + 1)..end {
+            paint = paint.union(&self.paint[j]);
+            hit = hit.union(&self.hit[j]);
+            pending = pending.union(&self.pending[j]);
+        }
+        BvhBounds { paint, hit, pending }
+    }
+}
+
 /// A draw list (the canvas's, a layer's, an offset group's content) with a 4-ary bounding volume
 /// hierarchy over its paint-ordered items: `collect`, `reveal_text`, and `hit`/`hits` prune whole
 /// subtrees in O(log N + k) while preserving exact paint/z-order.
 struct List {
     items: Vec<Item>,
-    leaves: Vec<BvhBounds>,
+    leaves: BvhLevel,
     leaf_dirty: Vec<bool>,
     /// Internal pyramid levels above `leaves`, bottom-up (`levels[n_levels - 1]` has length 1).
-    levels: Vec<Vec<BvhBounds>>,
+    levels: Vec<BvhLevel>,
     n_levels: usize,
     /// Leaf indices dirtied since the last refit (deduplicated via `leaf_dirty`).
     dirty_leaves: Vec<u32>,
     root: BvhBounds,
-    dirty: bool,
-    hit_dirty: bool,
-    full_rebuild: bool,
+    bvh: BvhDirty,
     /// Enclosing draw list and item slot (`NONE` for the canvas root list).
     parent_list: u32,
     parent_slot: u32,
@@ -423,15 +863,13 @@ impl Default for List {
     fn default() -> Self {
         List {
             items: Vec::new(),
-            leaves: Vec::new(),
+            leaves: BvhLevel::default(),
             leaf_dirty: Vec::new(),
             levels: Vec::new(),
             n_levels: 0,
             dirty_leaves: Vec::new(),
             root: BvhBounds::default(),
-            dirty: false,
-            hit_dirty: false,
-            full_rebuild: false,
+            bvh: BvhDirty::Clean,
             parent_list: NONE,
             parent_slot: 0,
         }
@@ -443,7 +881,7 @@ impl List {
     fn reset_bvh(&mut self) {
         let n_leaves = self.items.len().div_ceil(CHUNK);
         self.leaves.clear();
-        self.leaves.resize(n_leaves, BvhBounds::default());
+        self.leaves.resize(n_leaves);
         self.leaf_dirty.clear();
         self.leaf_dirty.resize(n_leaves, true);
         self.dirty_leaves.clear();
@@ -452,10 +890,10 @@ impl List {
         while cur_len > 1 {
             let next_len = cur_len.div_ceil(BVH_B);
             if lv == self.levels.len() {
-                self.levels.push(Vec::new());
+                self.levels.push(BvhLevel::default());
             }
             self.levels[lv].clear();
-            self.levels[lv].resize(next_len, BvhBounds::default());
+            self.levels[lv].resize(next_len);
             cur_len = next_len;
             lv += 1;
         }
@@ -464,9 +902,7 @@ impl List {
         }
         self.n_levels = lv;
         self.root = BvhBounds::default();
-        self.dirty = n_leaves > 0;
-        self.hit_dirty = n_leaves > 0;
-        self.full_rebuild = n_leaves > 0;
+        self.bvh = if n_leaves > 0 { BvhDirty::Full } else { BvhDirty::Clean };
     }
 
     /// Clears contents while keeping heap capacities for the next rebuild.
@@ -480,9 +916,7 @@ impl List {
         }
         self.n_levels = 0;
         self.root = BvhBounds::default();
-        self.dirty = false;
-        self.hit_dirty = false;
-        self.full_rebuild = false;
+        self.bvh = BvhDirty::Clean;
         self.parent_list = NONE;
         self.parent_slot = 0;
     }
@@ -502,33 +936,47 @@ const TRIM_AFTER: f64 = 0.5;
 /// How long an image keeps its texture while no shown element draws it (every element drawing
 /// it hidden or gone, its handle kept elsewhere: an app's cache, a hidden page).
 const IMAGE_KEEP: f64 = 10.0;
-/// A deadline the tree serves itself, on the host clock: when it is (none: not set), and
-/// whether that time has come (`serve`); its work takes it (`take_due`).
-#[derive(Clone, Copy, Debug, Default)]
-struct Deadline {
-    at: Option<f64>,
-    due: bool,
+/// A deadline the tree serves itself, on the host clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Deadline {
+    #[default]
+    Off,
+    Armed(f64),
+    Due,
 }
 
 impl Deadline {
     /// Set to `at` (or cleared), not due.
     fn set(&mut self, at: Option<f64>) {
-        self.at = at;
-        self.due = false;
+        *self = at.map_or(Deadline::Off, Deadline::Armed);
     }
     /// When it is, while it has not come.
     fn pending(&self) -> Option<f64> {
-        self.at.filter(|_| !self.due)
+        match *self {
+            Deadline::Armed(t) => Some(t),
+            Deadline::Off | Deadline::Due => None,
+        }
     }
     /// It is due once `now` reached it.
     fn serve(&mut self, now: f64) {
-        if self.at.is_some_and(|t| now >= t) {
-            self.due = true;
+        if let Deadline::Armed(t) = *self {
+            if now >= t {
+                *self = Deadline::Due;
+            }
         }
+    }
+    /// Whether it is due right now.
+    fn is_due(&self) -> bool {
+        matches!(*self, Deadline::Due)
     }
     /// Whether it was due; no longer.
     fn take_due(&mut self) -> bool {
-        std::mem::take(&mut self.due)
+        if matches!(*self, Deadline::Due) {
+            *self = Deadline::Off;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -545,6 +993,12 @@ struct ImageUse {
 
 pub struct Tree {
     els: Vec<El>,
+    /// Cold positioning state indexed 1-to-1 with `els`.
+    pos: Vec<PosSlot>,
+    /// Sparse state for promoted layers (keyed by slot index).
+    promoted: HashMap<u32, PromotedData>,
+    /// Sparse state for offset groups (keyed by slot index).
+    groups: HashMap<u32, GroupData>,
     /// What a dead id reads (`el`): an element with nothing in it, belonging nowhere.
     dead: El,
     free: Vec<u32>,
@@ -672,7 +1126,7 @@ fn taffy_ok<T>(r: taffy::TaffyResult<T>) {
 
 /// An element in a contract's message: its content and its tag.
 fn what(e: &El) -> String {
-    let content = match &e.content {
+    let content = match e.content.as_ref() {
         Content::None => "box".to_string(),
         Content::Text(t) => format!("text {:?}", t.text),
         Content::Icon(_) => "icon".to_string(),
@@ -681,11 +1135,6 @@ fn what(e: &El) -> String {
         Content::Effect(..) => "effect".to_string(),
     };
     format!("{content}, tag {}", e.tag)
-}
-
-/// A visual's plain-data fields, by value (its units left out: `None`).
-fn plain(v: &Visual) -> Visual {
-    Visual { units: None, ..*v }
 }
 
 fn px(v: f32, s: f32) -> i32 {
@@ -772,7 +1221,7 @@ impl Tree {
     pub fn sizes(&self) -> [usize; 8] {
         [
             self.els.len(),
-            self.els.iter().filter(|e| e.alive).count(),
+            self.els.iter().filter(|e| e.alive()).count(),
             self.free.len(),
             self.layers.len(),
             self.lists[..self.n_lists].iter().map(|l| l.items.len()).sum(),
@@ -784,12 +1233,14 @@ impl Tree {
     pub fn new(w: i32, h: i32, scale: f32) -> Self {
         let mut taffy = TaffyTree::new();
         taffy.disable_rounding();
+        let mut dead = El::blank(NodeId::from(u64::MAX), Layout::default(), Visual::default(), Content::None);
+        dead.flags.set(F_ALIVE, false);
         let mut t = Tree {
             els: Vec::new(),
-            dead: El {
-                alive: false,
-                ..El::blank(NodeId::from(u64::MAX), Layout::default(), Visual::default(), Content::None)
-            },
+            pos: Vec::new(),
+            promoted: HashMap::default(),
+            groups: HashMap::default(),
+            dead,
             free: Vec::new(),
             taffy,
             root: Id { idx: 0, gen: 0 },
@@ -824,7 +1275,7 @@ impl Tree {
             trim: Deadline::default(),
             exposed: false,
             freed_layers: Vec::new(),
-            images: HashMap::new(),
+            images: HashMap::default(),
             image_uploads: Vec::new(),
             images_moved: false,
             image_free: Deadline::default(),
@@ -871,21 +1322,68 @@ impl Tree {
 
     fn alloc(&mut self, layout: Layout, visual: Visual, content: Content) -> Id {
         let node = self.taffy.new_leaf(layout.to_taffy()).expect("taffy");
-        let el = El::blank(node, layout, visual, content);
         let idx = match self.free.pop() {
             Some(i) => {
-                let gen = self.els[i as usize].gen + 1;
-                let mut prims = std::mem::take(&mut self.els[i as usize].prims);
+                let slot = &mut self.els[i as usize];
+                let gen = slot.gen + 1;
+                let mut children = std::mem::take(&mut slot.children);
+                children.clear();
+                let mut prims = std::mem::take(&mut slot.prims);
                 prims.clear();
+                let mut lay_box = std::mem::replace(&mut slot.layout, Box::new(Layout::default()));
+                *lay_box = layout;
+                let mut con_box = std::mem::replace(&mut slot.content, Box::new(Content::None));
+                *con_box = content;
                 // Keep `page_tracked` and `loc_tracked` across slot reuse so each slot appears
                 // at most once in `page_els` / `sub_loc_nodes` until drained.
-                let page_tracked = self.els[i as usize].page_tracked;
-                let loc_tracked = self.els[i as usize].loc_tracked;
-                self.els[i as usize] = El { gen, prims, page_tracked, loc_tracked, ..el };
+                let page_tracked = slot.page_tracked;
+                let loc_tracked = slot.loc_tracked();
+                let (hot, extra, vis_bits) = split_visual(visual);
+                let mut flags = ElFlags(F_ALIVE | vis_bits);
+                flags.set(F_LOC_TRACKED, loc_tracked);
+                *slot = El {
+                    gen,
+                    parent: NONE,
+                    node,
+                    children,
+                    layout: lay_box,
+                    content: con_box,
+                    visual_extra: extra,
+                    unit_src: None,
+                    action: None,
+                    semantics: None,
+                    tag: 0,
+                    pages: 0,
+                    page_tracked,
+                    prims,
+                    visual: hot,
+                    flags,
+                    invalid: PAINT,
+                    tgt: 0,
+                    opacity: 1.0,
+                    grp: NONE,
+                    lgrp: NONE,
+                    own: NONE,
+                    slot: 0,
+                    slot_list: u32::MAX,
+                    text_margin: 0,
+                    translate: (0.0, 0.0),
+                    scroll: (0.0, 0.0),
+                    size: (0.0, 0.0),
+                    abs: Rect::EMPTY,
+                    wclip: Rect::HUGE,
+                    trect: Rect::EMPTY,
+                    tclip: Rect::HUGE,
+                    local: Rect::EMPTY,
+                    painted: Rect::EMPTY,
+                };
+                self.pos[i as usize] = PosSlot::default();
                 i
             }
             None => {
+                let el = El::blank(node, layout, visual, content);
                 self.els.push(el);
+                self.pos.push(PosSlot::default());
                 (self.els.len() - 1) as u32
             }
         };
@@ -904,7 +1402,17 @@ impl Tree {
     /// and changes nothing.
     #[inline]
     fn slot(&self, id: Id) -> Option<u32> {
-        self.els.get(id.idx as usize).is_some_and(|e| e.alive && e.gen == id.gen).then_some(id.idx)
+        self.els.get(id.idx as usize).is_some_and(|e| e.alive() && e.gen == id.gen).then_some(id.idx)
+    }
+
+    #[inline]
+    fn promoted_of(&self, i: u32) -> &PromotedData {
+        self.promoted.get(&i).unwrap_or(&DEFAULT_PROMOTED)
+    }
+
+    #[inline]
+    fn group_of(&self, i: u32) -> &GroupData {
+        self.groups.get(&i).unwrap_or(&DEFAULT_GROUP)
     }
 
     pub(crate) fn id_of(&self, idx: u32) -> Id {
@@ -922,6 +1430,11 @@ impl Tree {
     /// Starts (or stops) keeping the elements whose accessibility node may change (`access`).
     pub(crate) fn access_track(&mut self, on: bool) {
         self.access = on.then(Vec::new);
+    }
+
+    /// Marks the window root as changed for accessibility clients (e.g. title updates).
+    pub(crate) fn access_touch_root(&mut self) {
+        self.access_touch(self.root.idx);
     }
 
     /// Element `i` may look different to an assistive client: what it shows, where, its
@@ -944,7 +1457,7 @@ impl Tree {
 
     /// An offset group: its content moves by its offset (`access_box`).
     pub(crate) fn access_group(&self, id: Id) -> bool {
-        self.slot(id).is_some_and(|i| self.els[i as usize].group && !self.els[i as usize].promoted)
+        self.slot(id).is_some_and(|i| self.els[i as usize].group() && !self.els[i as usize].promoted())
     }
 
     /// Its box (px) in its offset group's content space, and, for a group, the offset its own
@@ -952,13 +1465,14 @@ impl Tree {
     pub(crate) fn access_box(&self, id: Id) -> (Rect, Option<(i32, i32)>) {
         let Some(i) = self.slot(id) else { return (Rect::EMPTY, None) };
         let e = &self.els[i as usize];
-        (e.abs, self.access_group(id).then_some(e.goff))
+        (e.abs, self.access_group(id).then(|| self.group_of(i).goff))
     }
 
     /// The element's parent; `None` for the root and for a dead id.
     pub fn parent(&self, id: Id) -> Option<Id> {
         let i = self.slot(id)?;
-        self.els[i as usize].parent.map(|p| self.id_of(p))
+        let p = self.els[i as usize].parent;
+        (p != NONE).then(|| self.id_of(p))
     }
 
     /// The element; a dead id reads as an empty one (default layout, visual and content, no
@@ -995,7 +1509,7 @@ impl Tree {
     }
 
     fn attach(&mut self, p: u32, id: Id, at: Option<usize>) {
-        self.els[id.idx as usize].parent = Some(p);
+        self.els[id.idx as usize].parent = p;
         let at = at.unwrap_or(self.els[p as usize].children.len()).min(self.els[p as usize].children.len());
         self.els[p as usize].children.insert(at, id.idx);
         let (pn, n) = (self.els[p as usize].node, self.els[id.idx as usize].node);
@@ -1010,7 +1524,8 @@ impl Tree {
             return;
         }
         let idx = id.idx;
-        if let Some(p) = self.els[idx as usize].parent {
+        let p = self.els[idx as usize].parent;
+        if p != NONE {
             self.why(p, "child removed");
             self.els[p as usize].children.retain(|&c| c != idx);
             let (pn, n) = (self.els[p as usize].node, self.els[idx as usize].node);
@@ -1031,29 +1546,37 @@ impl Tree {
         while let Some(i) = stack.pop() {
             stack.extend(self.els[i as usize].children.iter().copied());
             let e = &mut self.els[i as usize];
-            e.alive = false;
-            e.parent = None;
+            let promoted = e.promoted();
+            let node = e.node;
+            let pages = std::mem::take(&mut e.pages);
+            let had_images = e.draws_images();
+            e.flags.set(F_ALIVE, false);
+            e.flags.set(F_DRAWS_IMAGES, false);
+            e.flags.set(F_PROMOTED, false);
+            e.flags.set(F_GROUP, false);
+            e.parent = NONE;
             e.children.clear();
             e.action = None;
             e.semantics = None;
+            e.visual_extra = None;
             // Content may hold image handles: a dead element keeps none alive.
-            e.content = Content::None;
-            self.images_moved |= std::mem::take(&mut e.draws_images);
-            let pages = std::mem::take(&mut e.pages);
-            let (promoted, node) = (e.promoted, e.node);
+            *e.content = Content::None;
+            self.images_moved |= had_images;
             self.text.repage(pages, 0);
             taffy_ok(self.taffy.remove(node));
             self.damage_own(i);
             if promoted {
                 self.damage_comp(i);
                 self.free_layer(i);
+                self.promoted.remove(&i);
             }
+            self.groups.remove(&i);
             self.free.push(i);
         }
         self.walk = stack;
         let els = &self.els;
-        self.anims.retain(|a| els[a.el as usize].alive);
-        self.leaving.retain(|(l, _)| els[l.idx as usize].alive && els[l.idx as usize].gen == l.gen);
+        self.anims.retain(|a| els[a.el as usize].alive());
+        self.leaving.retain(|(l, _)| els[l.idx as usize].alive() && els[l.idx as usize].gen == l.gen);
         self.removal_version += 1;
         self.structure = true;
         self.layout_dirty = true;
@@ -1087,7 +1610,10 @@ impl Tree {
     #[cfg_attr(any(debug_assertions, test), track_caller)]
     pub fn reorder(&mut self, id: Id, at: usize) {
         let Some(i) = self.slot(id) else { return };
-        let Some(p) = self.els[i as usize].parent else { return };
+        let p = self.els[i as usize].parent;
+        if p == NONE {
+            return;
+        }
         self.why(p, "children reordered");
         let ch = &mut self.els[p as usize].children;
         ch.retain(|&c| c != i);
@@ -1105,7 +1631,7 @@ impl Tree {
     /// Notes the images element `i` draws: one not yet on the backend is uploaded next frame.
     fn use_images(&mut self, i: u32) {
         let e = &self.els[i as usize];
-        let was = e.draws_images;
+        let was = e.draws_images();
         let mut has = false;
         for h in e.content.images() {
             has = true;
@@ -1125,7 +1651,7 @@ impl Tree {
         // Drawing an image, or no longer (or hidden, or shown again): who shows which may have
         // changed.
         self.images_moved |= has || was;
-        self.els[i as usize].draws_images = has;
+        self.els[i as usize].flags.set(F_DRAWS_IMAGES, has);
     }
 
     /// Which images a shown element draws: one none has drawn for `IMAGE_KEEP` gives its
@@ -1140,9 +1666,9 @@ impl Tree {
         self.images.retain(|&id, u| {
             u.users.retain(|&i| {
                 let e = &els[i as usize];
-                e.alive && e.content.images().any(|h| h.id() == id)
+                e.alive() && e.content.images().any(|h| h.id() == id)
             });
-            if u.users.iter().any(|&i| !els[i as usize].hidden) {
+            if u.users.iter().any(|&i| !els[i as usize].hidden()) {
                 u.unshown_since = None;
                 return true;
             }
@@ -1172,7 +1698,7 @@ impl Tree {
             users.extend(self.images.get(&id).map_or(&[][..], |u| &u.users[..]));
             for &i in &users {
                 let e = &self.els[i as usize];
-                if e.alive && e.content.images().any(|h| h.id() == id) {
+                if e.alive() && e.content.images().any(|h| h.id() == id) {
                     self.flag(i, PAINT);
                 }
             }
@@ -1207,7 +1733,7 @@ impl Tree {
         self.full_layout = true;
         self.damage_window();
         for i in 0..self.els.len() as u32 {
-            if self.els[i as usize].alive {
+            if self.els[i as usize].alive() {
                 self.flag(i, PAINT);
                 let n = self.els[i as usize].node;
                 taffy_ok(self.taffy.mark_dirty(n));
@@ -1319,10 +1845,11 @@ impl Tree {
                 let mut i = if k < n { self.touched[k] } else { self.pos_dirty[k - n] };
                 while (i as usize) < self.on_path.len() && self.on_path[i as usize] != gen {
                     self.on_path[i as usize] = gen;
-                    match self.els[i as usize].parent {
-                        Some(p) => i = p,
-                        None => break,
+                    let p = self.els[i as usize].parent;
+                    if p == NONE {
+                        break;
                     }
+                    i = p;
                 }
             }
         }
@@ -1345,7 +1872,7 @@ impl Tree {
         if !self.alive(id) {
             return;
         }
-        let c = match &self.els[id.idx as usize].content {
+        let c = match self.els[id.idx as usize].content.as_ref() {
             Content::Icon(c) if c.icon == icon => return,
             Content::Icon(c) => IconContent { icon, named: true, ..*c },
             _ => IconContent { icon, size: 16.0, cut: None, named: true },
@@ -1357,80 +1884,40 @@ impl Tree {
 impl El {
     /// A new, live element with nothing set but what it is given.
     fn blank(node: NodeId, layout: Layout, visual: Visual, content: Content) -> El {
+        let (hot, extra, vis_bits) = split_visual(visual);
         El {
             gen: 0,
-            alive: true,
-            parent: None,
-            children: Vec::new(),
+            parent: NONE,
             node,
-            layout,
-            visual,
-            content,
-            tag: 0,
+            children: Vec::new(),
+            layout: Box::new(layout),
+            content: Box::new(content),
+            visual_extra: extra,
             unit_src: None,
-            hovered: false,
-            focused: false,
-            pressed: false,
-            lit: false,
-            disabled: false,
-            off: false,
-            hover_events: false,
-            press_events: false,
-            wheel_events: false,
-            scroll_events: false,
-            drag_events: false,
-            touch_drag: TouchDrag::Now,
-            editable: false,
-            ring: false,
             action: None,
             semantics: None,
-            promoted: false,
-            translate: (0.0, 0.0),
-            scroll: (0.0, 0.0),
-            group: false,
-            kid: NO_CTX,
-            size: (0.0, 0.0),
-            lay_loc: (0.0, 0.0),
-            loc_override: false,
-            loc_tracked: false,
-            definite_w: false,
-            definite_h: false,
-            in_baseline: false,
-            may_shrink_main: false,
-            abs: Rect::EMPTY,
-            wclip: Rect::HUGE,
-            tgt: 0,
-            trect: Rect::EMPTY,
-            tclip: Rect::HUGE,
-            opacity: 1.0,
-            hidden: false,
-            ptgt: 0,
-            prect: Rect::EMPTY,
-            pclip: Rect::HUGE,
-            popacity: 1.0,
-            lpad: 0,
-            comp_painted: Rect::EMPTY,
-            grp: NONE,
-            lgrp: NONE,
-            cgrp: NONE,
-            goff: (0, 0),
-            gclip: Rect::EMPTY,
-            gwclip: Rect::EMPTY,
-            gslot: 0,
-            gslot_list: NONE,
-            pkey: None,
-            own: NONE,
-            slot: 0,
-            comp_slot: 0,
-            slot_list: u32::MAX,
-            comp_list: u32::MAX,
-            invalid: PAINT,
-            text_pending: false,
-            draws_images: false,
-            text_margin: 0,
+            tag: 0,
             pages: 0,
             page_tracked: 0,
             prims: Vec::new(),
+            visual: hot,
+            flags: ElFlags(F_ALIVE | vis_bits),
+            invalid: PAINT,
+            tgt: 0,
+            opacity: 1.0,
+            grp: NONE,
+            lgrp: NONE,
+            own: NONE,
+            slot: 0,
+            slot_list: u32::MAX,
+            text_margin: 0,
+            translate: (0.0, 0.0),
+            scroll: (0.0, 0.0),
+            size: (0.0, 0.0),
+            abs: Rect::EMPTY,
+            wclip: Rect::HUGE,
+            trect: Rect::EMPTY,
+            tclip: Rect::HUGE,
             local: Rect::EMPTY,
             painted: Rect::EMPTY,
         }
@@ -1446,39 +1933,28 @@ impl El {
         }
     }
 
-    /// Where its composite shows in its parent's target: its composite's painted box, cut to the
-    /// parent's clip.
-    fn comp_shown(&self) -> Rect {
-        self.comp_painted.intersect(&self.pclip)
-    }
-
-    /// Where its layer's texture lands: its box grown by the layer's margin.
-    fn layer_dst(&self) -> Rect {
-        self.prect.inflate(self.lpad)
-    }
-
     /// The pointer can land on it (a click's target, a hover's): alive and shown, also when it
     /// was hidden this turn (before the frame that marks it `hidden`).
     pub(crate) fn landable(&self) -> bool {
-        self.alive && !self.hidden && self.shows_itself()
+        self.alive() && !self.hidden() && self.shows_itself()
     }
 
     /// It is set to show: visible and displayed (an ancestor may still hide it).
     pub(crate) fn shows_itself(&self) -> bool {
-        self.visual.visible && self.layout.display != Display::None
+        self.vis_visible() && self.layout.display != Display::None
     }
 
     /// Tab stops at it: written (`focusable`), else it can be pressed, dragged or typed in.
     pub fn focusable(&self) -> bool {
         match self.semantics.as_ref().and_then(|s| s.focusable) {
             Some(f) => f,
-            None => self.action.is_some() || self.drag_events || self.editable,
+            None => self.action.is_some() || self.drag_events() || self.editable(),
         }
     }
 
     /// The keyboard can reach it now: focusable, enabled and shown (as of the last frame).
     pub(crate) fn reachable(&self) -> bool {
-        self.landable() && self.focusable() && !self.disabled && !self.trect.is_empty()
+        self.landable() && self.focusable() && !self.disabled() && !self.trect.is_empty()
     }
 
     /// The pointer can land on it: a target, or an element that hears hover.
@@ -1487,11 +1963,49 @@ impl El {
     }
 
     pub fn is_target(&self) -> bool {
-        self.visual.hit
+        self.vis_hit()
             || self.action.is_some()
-            || self.visual.bg_hover.is_some()
-            || self.visual.bg_press.is_some()
-            || self.drag_events
-            || self.editable
+            || self.flags.has(F_HAS_STATE_BG)
+            || self.drag_events()
+            || self.editable()
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn el_size_within_budget() {
+        let sz = std::mem::size_of::<El>();
+        let pos_sz = std::mem::size_of::<PosSlot>();
+        let promo_sz = std::mem::size_of::<PromotedData>();
+        let group_sz = std::mem::size_of::<GroupData>();
+        let vis_hot_sz = std::mem::size_of::<VisualHot>();
+        let vis_extra_sz = std::mem::size_of::<VisualExtra>();
+        eprintln!(
+            "El={sz}B PosSlot={pos_sz}B PromotedData={promo_sz}B GroupData={group_sz}B VisualHot={vis_hot_sz}B VisualExtra={vis_extra_sz}B"
+        );
+        assert!(sz <= 384, "El is {sz} bytes, expected <= 384");
+    }
+
+    #[test]
+    fn bvh_soa_and_slot_reuse_keep_capacity() {
+        let mut tree = Tree::new(200, 200, 1.0);
+        let root = tree.root();
+        let parent = tree.add(root, Layout::default(), Visual::default(), Content::None);
+        for _ in 0..10 {
+            let _ = tree.add(parent, Layout::default(), Visual::default(), Content::None);
+        }
+        let cap_before = tree.els[parent.idx as usize].children.capacity();
+        assert!(cap_before >= 10);
+        tree.clear_children(parent);
+        assert_eq!(tree.els[parent.idx as usize].children.capacity(), cap_before);
+        let _ = tree.add(root, Layout::default(), Visual::default(), Content::None);
+        tree.remove(parent);
+        let reused = tree.add(root, Layout::default(), Visual::default(), Content::None);
+        assert_eq!(reused.idx, parent.idx);
+        assert!(tree.els[reused.idx as usize].children.capacity() >= cap_before);
+        assert!(tree.els[reused.idx as usize].children.is_empty());
     }
 }

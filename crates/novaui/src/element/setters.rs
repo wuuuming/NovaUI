@@ -36,7 +36,8 @@ impl Tree {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn dev_move(&mut self, id: Id, parent: Id, at: usize) {
         let (Some(i), Some(p)) = (self.slot(id), self.slot(parent)) else { return };
-        if let Some(old) = self.els[i as usize].parent {
+        let old = self.els[i as usize].parent;
+        if old != NONE {
             self.els[old as usize].children.retain(|&c| c != i);
             let (on, n) = (self.els[old as usize].node, self.els[i as usize].node);
             taffy_ok(self.taffy.remove_child(on, n));
@@ -44,8 +45,8 @@ impl Tree {
         }
         self.damage_own(i);
         // Positioned afresh where it lands.
-        self.els[i as usize].pkey = None;
-        self.els[i as usize].loc_override = false;
+        self.pos[i as usize].pkey = None;
+        self.els[i as usize].flags.set(F_LOC_OVERRIDE, false);
         self.full_layout = true;
         self.attach(p, id, Some(at));
         self.subtree_paint(i);
@@ -85,16 +86,14 @@ impl Tree {
             return;
         }
         let e = &mut self.els[id.idx as usize];
-        let old = e.layout;
+        let old = *e.layout;
         f(&mut e.layout);
-        if e.layout != old {
+        if *e.layout != old {
             let st = e.layout.to_taffy();
             let node = e.node;
             taffy_ok(self.taffy.set_style(node, st));
             self.touch_layout(id.idx);
-            if (old.display == Display::None) != (self.els[id.idx as usize].layout.display == Display::None) {
-                self.subtree_paint(id.idx);
-            } else if old.padding != self.els[id.idx as usize].layout.padding {
+            if old.padding != self.els[id.idx as usize].layout.padding {
                 // Text is placed inside the padding when it is recorded; a box whose size the
                 // layout fixes would otherwise keep its text where the old padding put it.
                 self.flag(id.idx, PAINT);
@@ -111,24 +110,26 @@ impl Tree {
         let e = &mut self.els[id.idx as usize];
         // Every field but the units is plain data: kept by value. The units are compared by
         // pointer first (the same `Rc` is the same units), by value only when they were replaced.
-        let old = Visual { units: None, ..plain(&e.visual) };
-        let old_units = e.visual.units.clone();
-        f(&mut e.visual);
-        let units_same = match (&old_units, &e.visual.units) {
+        let mut v = e.visual();
+        let old_units = v.units.clone();
+        let old = Visual { units: None, ..v.clone() };
+        f(&mut v);
+        let units_same = match (&old_units, &v.units) {
             (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b) || a == b,
             (a, b) => a.is_none() && b.is_none(),
         };
-        let now = plain(&e.visual);
-        let rest_same = Visual { opacity: old.opacity, units: None, ..now } == old;
-        if !(units_same && rest_same && e.visual.opacity == old.opacity) {
-            let v = &now;
-            // Opacity and visibility reach descendants; clip too.
-            let subtree = v.opacity != old.opacity || v.visible != old.visible || v.clip != old.clip;
-            let promoted = e.promoted;
-            self.why(id.idx, "visual");
+        let new_opacity = v.opacity;
+        let now = Visual { units: None, ..v.clone() };
+        let rest_same = Visual { opacity: old.opacity, units: None, ..now.clone() } == old;
+        if !(units_same && rest_same && new_opacity == old.opacity) {
+            let subtree = new_opacity != old.opacity || now.visible != old.visible || now.clip != old.clip;
+            let promoted = e.promoted();
             let composite_changed =
-                promoted && (v.plate != old.plate || v.shadow != old.shadow || v.material != old.material);
-            if v.material.is_some() != old.material.is_some() {
+                promoted && (now.plate != old.plate || now.shadow != old.shadow || now.material != old.material);
+            let material_toggled = now.material.is_some() != old.material.is_some();
+            e.apply_visual(v);
+            self.why(id.idx, "visual");
+            if material_toggled {
                 self.structure = true;
             }
             if subtree {
@@ -136,7 +137,8 @@ impl Tree {
             }
             // A layer's opacity is applied when it is composited: its content is unchanged.
             let only_opacity = promoted && units_same && rest_same;
-            if !only_opacity {
+            let only_interaction = units_same && Visual { cursor: old.cursor, hit: old.hit, units: None, ..now } == old;
+            if !only_opacity && !only_interaction {
                 self.flag(id.idx, PAINT);
             }
             if composite_changed {
@@ -152,11 +154,11 @@ impl Tree {
             return;
         }
         let e = &mut self.els[id.idx as usize];
-        if e.content != c {
+        if *e.content != c {
             if e.unit_src.is_some() {
                 self.unit_version += 1;
             }
-            let relayout = match (&e.content, &c) {
+            let relayout = match (e.content.as_ref(), &c) {
                 (Content::Text(a), Content::Text(b)) => {
                     a.text != b.text
                         || a.size != b.size
@@ -169,7 +171,7 @@ impl Tree {
                 (Content::Path(a), Content::Path(b)) => a.size != b.size,
                 (a, b) => std::mem::discriminant(a) != std::mem::discriminant(b),
             };
-            e.content = c;
+            *e.content = c;
             self.why(id.idx, "content");
             self.content_changed(id.idx, relayout);
         }
@@ -196,7 +198,7 @@ impl Tree {
             return;
         }
         let e = &mut self.els[id.idx as usize];
-        let Content::Text(t) = &mut e.content else { return };
+        let Content::Text(t) = e.content.as_mut() else { return };
         if t.text == s {
             return;
         }
@@ -211,7 +213,8 @@ impl Tree {
 
     /// Edit the text's kept drawing buffers and damage it only if a unit changed.
     pub(crate) fn edit_units(&mut self, id: Id, edit: impl FnOnce(&mut crate::style::Units) -> bool) {
-        let slot = &mut self.els[id.idx as usize].visual.units;
+        let extra = self.els[id.idx as usize].visual_extra.get_or_insert_with(Default::default);
+        let slot = &mut extra.units;
         let first = slot.is_none();
         let units = slot.get_or_insert_with(Default::default);
         if edit(std::rc::Rc::make_mut(units)) || first {
@@ -243,7 +246,7 @@ impl Tree {
     /// atlas, no layout of the tree.
     pub fn text_lines(&mut self, id: Id, width: f32) -> usize {
         let Some(i) = self.slot(id) else { return 0 };
-        let Content::Text(t) = &self.els[i as usize].content else { return 0 };
+        let Content::Text(t) = self.els[i as usize].content.as_ref() else { return 0 };
         let s = self.scale;
         let wpx = if t.wrap { text_width_px(width, s) } else { 0 };
         self.text.measure(&t.text, &t.style(s), wpx, t.max_lines()).lines
@@ -251,14 +254,14 @@ impl Tree {
 
     /// A text's line height, in dips.
     pub fn text_line(&self, id: Id) -> Option<f32> {
-        match &self.el(id).content {
+        match self.el(id).content.as_ref() {
             Content::Text(t) => Some(t.line),
             _ => None,
         }
     }
 
     pub fn text_of(&self, id: Id) -> Option<&str> {
-        match &self.el(id).content {
+        match self.el(id).content.as_ref() {
             Content::Text(t) => Some(&t.text),
             _ => None,
         }
@@ -276,15 +279,15 @@ impl Tree {
         }
         let e = &mut self.els[id.idx as usize];
         let bit = match state {
-            State::Hovered => &mut e.hovered,
-            State::Focused => &mut e.focused,
-            State::Pressed => &mut e.pressed,
-            State::Lit => &mut e.lit,
-            State::Disabled => &mut e.disabled,
-            State::Off => &mut e.off,
+            State::Hovered => F_HOVERED,
+            State::Focused => F_FOCUSED,
+            State::Pressed => F_PRESSED,
+            State::Lit => F_LIT,
+            State::Disabled => F_DISABLED,
+            State::Off => F_OFF,
         };
-        if *bit != on {
-            *bit = on;
+        if e.flags.has(bit) != on {
+            e.flags.set(bit, on);
             self.why(id.idx, "state");
             self.flag(id.idx, PAINT);
         }
@@ -306,8 +309,8 @@ impl Tree {
         stack.push(id.idx);
         while let Some(i) = stack.pop() {
             let e = &mut self.els[i as usize];
-            if e.disabled != on {
-                e.disabled = on;
+            if e.flags.has(F_DISABLED) != on {
+                e.flags.set(F_DISABLED, on);
                 self.why(i, "disabled");
                 self.flag(i, PAINT);
             }
@@ -323,7 +326,7 @@ impl Tree {
     /// A text field's element (`Ui::text_field`): a hit target that takes the focus.
     pub(crate) fn set_editable(&mut self, id: Id) {
         if self.alive(id) {
-            self.els[id.idx as usize].editable = true;
+            self.els[id.idx as usize].flags.set(F_EDITABLE, true);
             self.access_touch(id.idx);
         }
     }
@@ -358,41 +361,65 @@ impl Tree {
     /// items move to a list of their own, in other coordinates).
     fn make_group(&mut self, i: u32) {
         let e = &self.els[i as usize];
-        if e.group || e.promoted || e.children.is_empty() || i == self.root.idx {
+        if e.group() || e.promoted() || e.children.is_empty() || i == self.root.idx {
             return;
         }
         self.damage_under(i);
-        self.els[i as usize].group = true;
+        self.els[i as usize].flags.set(F_GROUP, true);
+        self.groups.entry(i).or_default();
         self.structure = true;
     }
 
     #[cfg_attr(any(debug_assertions, test), track_caller)]
     pub fn set_opacity(&mut self, id: Id, o: f32) {
-        self.set_visual(id, |v| v.opacity = o);
+        if !self.alive(id) {
+            return;
+        }
+        let e = &mut self.els[id.idx as usize];
+        if e.visual.opacity != o {
+            let promoted = e.promoted();
+            e.visual.opacity = o;
+            self.why(id.idx, "visual");
+            self.pos_dirty.push(id.idx);
+            if !promoted {
+                self.flag(id.idx, PAINT);
+            }
+        }
     }
 
     #[cfg_attr(any(debug_assertions, test), track_caller)]
     pub fn set_visible(&mut self, id: Id, on: bool) {
-        self.set_visual(id, |v| v.visible = on);
+        if !self.alive(id) {
+            return;
+        }
+        let e = &mut self.els[id.idx as usize];
+        if e.flags.has(F_VIS_VISIBLE) != on {
+            e.flags.set(F_VIS_VISIBLE, on);
+            self.why(id.idx, "visual");
+            self.pos_dirty.push(id.idx);
+            self.flag(id.idx, PAINT);
+        }
     }
 
     /// Promotes an element to its own layer (texture): changes of its translation and opacity
     /// then cost only a composite, and changes inside it re-raster only the layer.
     #[cfg_attr(any(debug_assertions, test), track_caller)]
     pub fn set_promoted(&mut self, id: Id, on: bool) {
-        if !self.alive(id) || self.els[id.idx as usize].promoted == on {
+        if !self.alive(id) || self.els[id.idx as usize].promoted() == on {
             return;
         }
         self.why(id.idx, "promoted");
-        self.els[id.idx as usize].promoted = on;
+        self.els[id.idx as usize].flags.set(F_PROMOTED, on);
         self.damage_own(id.idx);
         if on {
+            self.promoted.entry(id.idx).or_default();
             // What is under it leaves the target it was drawn in for the layer, cut at the
             // layer's edge: what showed past that edge is gone.
             self.damage_under(id.idx);
         } else {
             self.damage_comp(id.idx);
             self.free_layer(id.idx);
+            self.promoted.remove(&id.idx);
         }
         self.structure = true;
         self.pos_dirty.push(id.idx);
@@ -401,7 +428,7 @@ impl Tree {
 
     pub fn set_action(&mut self, id: Id, a: Option<&str>) {
         if self.alive(id) {
-            self.els[id.idx as usize].action = a.map(crate::app::Action::parse);
+            self.els[id.idx as usize].action = a.map(|s| Box::new(crate::app::Action::parse(s)));
             self.access_touch(id.idx);
         }
     }
@@ -430,8 +457,8 @@ impl Tree {
 
     /// Draws (or stops drawing) the focus visual around `id` (`Ui`'s keyboard focus).
     pub(crate) fn set_ring(&mut self, id: Id, on: bool) {
-        if self.alive(id) && self.els[id.idx as usize].ring != on {
-            self.els[id.idx as usize].ring = on;
+        if self.alive(id) && self.els[id.idx as usize].ring() != on {
+            self.els[id.idx as usize].flags.set(F_RING, on);
             self.why(id.idx, "focus visual");
             self.flag(id.idx, PAINT);
         }
@@ -446,7 +473,7 @@ impl Tree {
     /// How a finger drags it (`TouchDrag`).
     pub fn set_touch_drag(&mut self, id: Id, how: TouchDrag) {
         if self.alive(id) {
-            self.els[id.idx as usize].touch_drag = how;
+            self.els[id.idx as usize].flags.set_touch_drag(how);
         }
     }
 
@@ -454,13 +481,14 @@ impl Tree {
     pub fn set_listen(&mut self, id: Id, listen: Listen, on: bool) {
         if self.alive(id) {
             let e = &mut self.els[id.idx as usize];
-            match listen {
-                Listen::Hover => e.hover_events = on,
-                Listen::Press => e.press_events = on,
-                Listen::Wheel => e.wheel_events = on,
-                Listen::Scroll => e.scroll_events = on,
-                Listen::Drag => e.drag_events = on,
-            }
+            let bit = match listen {
+                Listen::Hover => F_HOVER_EVENTS,
+                Listen::Press => F_PRESS_EVENTS,
+                Listen::Wheel => F_WHEEL_EVENTS,
+                Listen::Scroll => F_SCROLL_EVENTS,
+                Listen::Drag => F_DRAG_EVENTS,
+            };
+            e.flags.set(bit, on);
             self.access_touch(id.idx);
         }
     }
