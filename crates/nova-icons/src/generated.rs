@@ -103,6 +103,9 @@ use crate::{IconEntry, MasterEntry, OutlineEntry, Variant};
 /// | `SlideText` | U+F0026 | Slide Text | Regular | 16/20/24 | own 24-grid ink box | Text shown on the desktop (desktop lyrics). |
 /// | `Copy` | U+F0027 | Copy | Regular | 16/20/24 | own 24-grid ink box | Menus: copy the song's words or lyrics. |
 /// | `MultiselectLtr` | U+F0028 | Multiselect LTR | Regular | 16/20/24 | own 24-grid ink box | The queue's multi-select toggle. |
+/// | `Share` | U+F0029 | Share | Regular | 16/20/24 | own 24-grid ink box | Menus: share an online song link. |
+/// | `ClipboardPaste` | U+F002A | Clipboard Paste | Regular | 16/20/24 | own 24-grid ink box | Text box: paste from the clipboard. |
+/// | `Link` | U+F002B | Link | Regular | 16/20/24 | own 24-grid ink box | List menu: add an online song by link. |
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum Icon {
@@ -298,11 +301,17 @@ pub enum Icon {
     Copy,
     /// Fluent `Multiselect LTR` Regular; key U+F0028. The queue's multi-select toggle.
     MultiselectLtr,
+    /// Fluent `Share` Regular; key U+F0029. Menus: share an online song link.
+    Share,
+    /// Fluent `Clipboard Paste` Regular; key U+F002A. Text box: paste from the clipboard.
+    ClipboardPaste,
+    /// Fluent `Link` Regular; key U+F002B. List menu: add an online song by link.
+    Link,
 }
 
 impl Icon {
     /// Every icon, in manifest order.
-    pub const ALL: [Icon; 96] = [
+    pub const ALL: [Icon; 99] = [
         Icon::Navigation,
         Icon::WeatherSunny,
         Icon::WeatherMoon,
@@ -399,10 +408,13 @@ impl Icon {
         Icon::SlideText,
         Icon::Copy,
         Icon::MultiselectLtr,
+        Icon::Share,
+        Icon::ClipboardPaste,
+        Icon::Link,
     ];
 }
 
-pub(crate) static ICONS: [IconEntry; 96] = [
+pub(crate) static ICONS: [IconEntry; 99] = [
     IconEntry {
         name: "Navigation",
         key: '\u{E700}',
@@ -1267,10 +1279,37 @@ pub(crate) static ICONS: [IconEntry; 96] = [
         outline: 93,
         place: [0.0832926407456398, 0.1457926481962204, 0.9166666865348816, 0.8542073369026184],
     },
+    IconEntry {
+        name: "Share",
+        key: '\u{F0029}',
+        key_str: "\u{F0029}",
+        fluent: "Share",
+        variant: Variant::Regular,
+        outline: 94,
+        place: [0.125, 0.08327355980873108, 0.9583537578582764, 0.875],
+    },
+    IconEntry {
+        name: "ClipboardPaste",
+        key: '\u{F002A}',
+        key_str: "\u{F002A}",
+        fluent: "Clipboard Paste",
+        variant: Variant::Regular,
+        outline: 95,
+        place: [0.125, 0.0833333358168602, 0.875, 0.9168294072151184],
+    },
+    IconEntry {
+        name: "Link",
+        key: '\u{F002B}',
+        key_str: "\u{F002B}",
+        fluent: "Link",
+        variant: Variant::Regular,
+        outline: 96,
+        place: [0.0833333358168602, 0.2916666567325592, 0.9166666865348816, 0.7083333134651184],
+    },
 ];
 
 /// `(key, icon)` sorted by key, for `Icon::from_key`.
-pub(crate) static KEYS: [(char, Icon); 96] = [
+pub(crate) static KEYS: [(char, Icon); 99] = [
     ('\u{E700}', Icon::Navigation),
     ('\u{E706}', Icon::WeatherSunny),
     ('\u{E708}', Icon::WeatherMoon),
@@ -1367,9 +1406,12 @@ pub(crate) static KEYS: [(char, Icon); 96] = [
     ('\u{F0026}', Icon::SlideText),
     ('\u{F0027}', Icon::Copy),
     ('\u{F0028}', Icon::MultiselectLtr),
+    ('\u{F0029}', Icon::Share),
+    ('\u{F002A}', Icon::ClipboardPaste),
+    ('\u{F002B}', Icon::Link),
 ];
 
-pub(crate) static OUTLINES: [OutlineEntry; 94] = [
+pub(crate) static OUTLINES: [OutlineEntry; 97] = [
     OutlineEntry { first_master: 0, masters: 3 },   // Navigation regular
     OutlineEntry { first_master: 3, masters: 3 },   // Weather Sunny regular
     OutlineEntry { first_master: 6, masters: 3 },   // Weather Moon regular
@@ -1464,9 +1506,12 @@ pub(crate) static OUTLINES: [OutlineEntry; 94] = [
     OutlineEntry { first_master: 244, masters: 3 }, // Slide Text regular
     OutlineEntry { first_master: 247, masters: 3 }, // Copy regular
     OutlineEntry { first_master: 250, masters: 3 }, // Multiselect LTR regular
+    OutlineEntry { first_master: 253, masters: 3 }, // Share regular
+    OutlineEntry { first_master: 256, masters: 3 }, // Clipboard Paste regular
+    OutlineEntry { first_master: 259, masters: 3 }, // Link regular
 ];
 
-pub(crate) static MASTERS: [MasterEntry; 253] = [
+pub(crate) static MASTERS: [MasterEntry; 262] = [
     MasterEntry { design: 16, verbs: 0, verb_len: 24, points: 0, point_len: 45, ink: [2.0, 3.0, 14.0, 12.0] }, // ic_fluent_navigation_16_regular.svg
     MasterEntry { design: 20, verbs: 24, verb_len: 24, points: 45, point_len: 45, ink: [2.0, 4.0, 18.0, 15.0] }, // ic_fluent_navigation_20_regular.svg
     MasterEntry {
@@ -2861,4 +2906,48 @@ pub(crate) static MASTERS: [MasterEntry; 253] = [
         point_len: 91,
         ink: [1.9990234375, 3.4990234375, 22.0, 20.5009765625],
     }, // ic_fluent_multiselect_ltr_24_regular.svg
+    MasterEntry {
+        design: 16,
+        verbs: 8732,
+        verb_len: 49,
+        points: 16641,
+        point_len: 98,
+        ink: [2.0, 1.0008288621902466, 16.0, 14.0],
+    }, // ic_fluent_share_16_regular.svg
+    MasterEntry {
+        design: 20,
+        verbs: 8781,
+        verb_len: 52,
+        points: 16739,
+        point_len: 105,
+        ink: [3.0, 1.9990260601043701, 19.0, 17.0],
+    }, // ic_fluent_share_20_regular.svg
+    MasterEntry {
+        design: 24,
+        verbs: 8833,
+        verb_len: 55,
+        points: 16844,
+        point_len: 110,
+        ink: [3.0, 1.998565435409546, 23.000490188598633, 21.0],
+    }, // ic_fluent_share_24_regular.svg
+    MasterEntry { design: 16, verbs: 8888, verb_len: 60, points: 16954, point_len: 112, ink: [2.0, 1.0, 14.0, 15.0] }, // ic_fluent_clipboard_paste_16_regular.svg
+    MasterEntry { design: 20, verbs: 8948, verb_len: 56, points: 17066, point_len: 104, ink: [3.0, 2.0, 17.0, 18.0] }, // ic_fluent_clipboard_paste_20_regular.svg
+    MasterEntry {
+        design: 24,
+        verbs: 9004,
+        verb_len: 71,
+        points: 17170,
+        point_len: 119,
+        ink: [3.0, 2.0, 21.0, 22.00390625],
+    }, // ic_fluent_clipboard_paste_24_regular.svg
+    MasterEntry {
+        design: 16,
+        verbs: 9075,
+        verb_len: 50,
+        points: 17289,
+        point_len: 87,
+        ink: [2.0, 4.0, 14.0, 11.003955841064453],
+    }, // ic_fluent_link_16_regular.svg
+    MasterEntry { design: 20, verbs: 9125, verb_len: 48, points: 17376, point_len: 85, ink: [2.0, 6.0, 18.0, 14.0] }, // ic_fluent_link_20_regular.svg
+    MasterEntry { design: 24, verbs: 9173, verb_len: 48, points: 17461, point_len: 85, ink: [2.0, 7.0, 22.0, 17.0] }, // ic_fluent_link_24_regular.svg
 ];

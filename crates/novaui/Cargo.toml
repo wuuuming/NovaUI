@@ -1,6 +1,6 @@
 [package]
 name = "novaui"
-version = "0.0.3"
+version = "0.0.4"
 license = "MIT OR Apache-2.0"
 edition = "2021"
 description = "Retained, damage-driven UI framework: work per frame is proportional to what changed."

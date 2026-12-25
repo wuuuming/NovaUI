@@ -232,6 +232,12 @@ pub struct TextEdit {
     pub blink_on: bool,
     /// Horizontal scroll (dips) keeping the caret in view.
     pub scroll: f32,
+    /// Last geometry (`w`, `h`, `pad_l`, `pad_r`, `scale`) used by `sync_edit` while focused.
+    synced_box: (f32, f32, f32, f32, f32),
+    /// Last window rect used to compute `io.ime_at` while focused.
+    synced_rect: Rect,
+    /// Cached `(in_field(caret_x), line_y, line_px)` for move-only `io.ime_at` updates.
+    ime_local: (f32, f32, i32),
     pub(crate) fg: Color,
     pub(crate) hint_fg: Color,
 }
@@ -325,6 +331,9 @@ impl Ui {
                 action: None,
                 blink_on: false,
                 scroll: 0.0,
+                synced_box: (0.0, 0.0, 0.0, 0.0, 0.0),
+                synced_rect: Rect::EMPTY,
+                ime_local: (0.0, 0.0, 0),
                 fg,
                 hint_fg,
             },
@@ -492,16 +501,19 @@ impl Ui {
         let (w, h) = self.tree.size(id);
         let room = (w - pad_l - pad_r).max(1.0);
         // Keep the caret in view: scroll only as far as needed (WinUI TextBox).
+        // Before the first layout (`w <= 0`), defer scrolling so an unlaid-out box does not push
+        // the text off to the left.
         let full = carets.iter().copied().fold(0.0, f32::max);
         let mut scroll = e.scroll;
-        if caret_x - scroll > room - 1.0 {
-            scroll = caret_x - room + 1.0;
-        }
-        if caret_x - scroll < 0.0 {
-            scroll = caret_x;
-        }
-        scroll = scroll.clamp(0.0, (full - room + 1.0).max(0.0));
-        if !focused {
+        if focused && w > 0.0 {
+            if caret_x - scroll > room - 1.0 {
+                scroll = caret_x - room + 1.0;
+            }
+            if caret_x - scroll < 0.0 {
+                scroll = caret_x;
+            }
+            scroll = scroll.clamp(0.0, (full - room + 1.0).max(0.0));
+        } else {
             scroll = 0.0;
         }
         if let Some(e) = self.io.edits.get_mut(&id) {
@@ -511,6 +523,14 @@ impl Ui {
         // Where text x `at` (dips from the text's start) is in the field: the left padding less
         // the scroll.
         let in_field = |at: f32| pad_l + at - scroll;
+        let line_px = style.line.round() as i32;
+        let caret_local = in_field(caret_x);
+        let rect = if focused { self.tree.rect(id) } else { Rect::EMPTY };
+        if let Some(e) = self.io.edits.get_mut(&id) {
+            e.synced_box = if focused { (w, h, pad_l, pad_r, s) } else { (0.0, 0.0, 0.0, 0.0, 0.0) };
+            e.synced_rect = rect;
+            e.ime_local = (caret_local, line_y, line_px);
+        }
         self.tree.set_text(text_el, &label);
         self.tree.set_visual(text_el, |v| v.fg = if empty { hint_fg } else { fg });
         self.tree.set_layout(text_el, |l| {
@@ -556,12 +576,34 @@ impl Ui {
             None => self.tree.set_visual(ime_el, |v| v.visible = false),
         }
         if focused {
-            let r = self.tree.rect(id);
-            let x = r.x + (in_field(caret_x) * s) as i32;
-            let y = r.y + (line_y * s) as i32;
-            self.io.ime_at = Some((x, y, (style.line).round() as i32));
+            let x = rect.x + (caret_local * s) as i32;
+            let y = rect.y + (line_y * s) as i32;
+            self.io.ime_at = Some((x, y, line_px));
         } else if !self.ime_on() {
             self.io.ime_at = None;
+        }
+    }
+
+    /// Re-syncs the focused text field after layout or window movement: a box/padding/scale
+    /// change re-runs `sync_edit`; a move-only rect change updates `io.ime_at` in O(1).
+    pub(crate) fn sync_focused_edit(&mut self) {
+        let Some(id) = self.focused_field() else { return };
+        if !self.tree.alive(id) {
+            return;
+        }
+        let s = self.tree.scale();
+        let (w, h) = self.tree.size(id);
+        let lay = self.tree.el(id).layout();
+        let (pad_l, pad_r) = (lay.padding[crate::style::side::LEFT], lay.padding[crate::style::side::RIGHT]);
+        let box_now = (w, h, pad_l, pad_r, s);
+        let rect_now = self.tree.rect(id);
+        let Some(e) = self.io.edits.get_mut(&id) else { return };
+        if e.synced_box != box_now {
+            self.sync_edit(id);
+        } else if e.synced_rect != rect_now {
+            e.synced_rect = rect_now;
+            let (cx, cy, ch) = e.ime_local;
+            self.io.ime_at = Some((rect_now.x + (cx * s) as i32, rect_now.y + (cy * s) as i32, ch));
         }
     }
 
@@ -841,5 +883,90 @@ mod tests {
         ui.input(crate::input::Input::Preedit("hao".into(), 3));
         assert!(ui.edit_key(field, crate::input::key::ESCAPE, Mods::default()));
         assert!(ui.io.edits[&field].st.preedit.is_empty());
+    }
+
+    #[test]
+    fn focused_before_first_layout_centers_and_keeps_scroll_in_view() {
+        struct ShiftApp {
+            row: Id,
+        }
+        impl crate::app::App for ShiftApp {
+            fn init(&mut self, _ui: &mut Ui) {}
+            fn event(&mut self, _ui: &mut Ui, _ev: Event) {}
+            fn after_layout(&mut self, ui: &mut Ui) {
+                ui.tree.set_layout(self.row, |l| {
+                    l.inset = [Len::Px(60.0), Len::Auto, Len::Auto, Len::Px(40.0)];
+                });
+            }
+            fn nc_hit(&self, _ui: &Ui, _x: i32, _y: i32) -> crate::app::NcHit {
+                crate::app::NcHit::Client
+            }
+        }
+
+        let mut ui = Ui::new(400, 200, 1.0);
+        let root = ui.tree.root();
+        let row = ui.tree.add(
+            root,
+            Layout {
+                position: Position::Absolute,
+                width: Len::Px(260.0),
+                height: Len::Px(32.0),
+                inset: [Len::Px(0.0), Len::Auto, Len::Auto, Len::Px(0.0)],
+                ..Default::default()
+            },
+            Visual::default(),
+            Content::None,
+        );
+        let field = ui.tree.add(
+            row,
+            Layout { grow: 1.0, height: Len::Px(28.0), padding: [0.0, 8.0, 0.0, 8.0], ..Default::default() },
+            Visual::default(),
+            Content::None,
+        );
+        let style = TextContent { size: 14.0, line: 20.0, ..Default::default() };
+        ui.make_edit(field, style, [1.0; 4], [0.5; 4], "name");
+        ui.set_edit_text(field, "A13y12a11喜欢的音乐");
+        ui.set_focus(Some(field));
+
+        let mut app = ShiftApp { row };
+        crate::app::settle(&mut app, &mut ui, 0);
+        ui.tree.resolve_layout();
+
+        let (scroll, text_el, caret_el) = {
+            let e = &ui.io.edits[&field];
+            (e.scroll, e.text_el, e.caret_el)
+        };
+        assert_eq!(scroll, 0.0, "text must not scroll off before first layout");
+        assert_eq!(ui.tree.el(text_el).layout().inset[side::LEFT], Len::Px(8.0));
+        let text_top = match ui.tree.el(text_el).layout().inset[side::TOP] {
+            Len::Px(v) => v,
+            other => panic!("expected Px top inset on text_el, got {other:?}"),
+        };
+        let caret_top = match ui.tree.el(caret_el).layout().inset[side::TOP] {
+            Len::Px(v) => v,
+            other => panic!("expected Px top inset on caret_el, got {other:?}"),
+        };
+        assert!(text_top > 0.0, "text must be vertically centred, got top={text_top}");
+        assert_eq!(caret_top, text_top);
+        let caret_left = match ui.tree.el(caret_el).layout().inset[side::LEFT] {
+            Len::Px(v) => v,
+            other => panic!("expected Px left inset on caret_el, got {other:?}"),
+        };
+        assert!(caret_left > 8.0, "caret must sit at end of text inside field, got {caret_left}");
+        let rect = ui.tree.rect(field);
+        let (ime_x, ime_y, _) = ui.io.ime_at.expect("ime_at should be set while focused");
+        assert!(rect.x >= 40 && rect.y >= 60, "row must have shifted in after_layout, rect={rect:?}");
+        assert!(ime_x >= rect.x + 8, "ime_x={ime_x} should follow shifted rect={rect:?}");
+        assert!(ime_y > rect.y, "ime_y={ime_y} should be vertically centred in rect={rect:?}");
+
+        // Narrow the field so text overflows: scroll must advance to keep caret in view.
+        ui.tree.set_layout(row, |l| l.width = Len::Px(60.0));
+        crate::app::settle(&mut app, &mut ui, 0);
+        assert!(ui.io.edits[&field].scroll > 0.0, "narrow field must scroll to keep caret visible");
+
+        // Widen back: scroll must return to 0.
+        ui.tree.set_layout(row, |l| l.width = Len::Px(260.0));
+        crate::app::settle(&mut app, &mut ui, 0);
+        assert_eq!(ui.io.edits[&field].scroll, 0.0, "widened field must reset scroll to 0");
     }
 }

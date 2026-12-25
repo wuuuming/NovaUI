@@ -111,3 +111,6 @@ FontDecrease	F0025	Font Decrease	regular	native	Smaller text.
 SlideText	F0026	Slide Text	regular	native	Text shown on the desktop (desktop lyrics).
 Copy	F0027	Copy	regular	native	Menus: copy the song's words or lyrics.
 MultiselectLtr	F0028	Multiselect LTR	regular	native	The queue's multi-select toggle.
+Share	F0029	Share	regular	native	Menus: share an online song link.
+ClipboardPaste	F002A	Clipboard Paste	regular	native	Text box: paste from the clipboard.
+Link	F002B	Link	regular	native	List menu: add an online song by link.

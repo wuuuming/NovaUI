@@ -882,11 +882,11 @@ dependencies = [
 
 [[package]]
 name = "nova-icons"
-version = "0.0.3"
+version = "0.0.4"
 
 [[package]]
 name = "novaui"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "novaui-shaders"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "naga",
 ]

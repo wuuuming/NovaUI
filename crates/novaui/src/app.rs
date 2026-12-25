@@ -682,13 +682,18 @@ impl Ui {
 
     /// Draws the tree's pending frame into `be` at `now`. Returns false when nothing was drawn.
     pub(crate) fn frame(&mut self, be: &mut dyn crate::render::Backend, now: f64) -> bool {
-        let Some(tr) = &mut self.trace else { return self.tree.frame(be, now) };
+        let Some(tr) = &mut self.trace else {
+            let drew = self.tree.frame(be, now);
+            self.sync_focused_edit();
+            return drew;
+        };
         let (t, a) = (std::time::Instant::now(), crate::trace::ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed));
         tr.gpu_timing(be);
         let drew = self.tree.frame(be, now);
         let allocs = crate::trace::ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed) - a;
         tr.frame(&self.tree, drew, t.elapsed().as_micros() as u64, allocs);
         tr.gpu_frames(be);
+        self.sync_focused_edit();
         drew
     }
 
@@ -733,10 +738,15 @@ pub fn settle<A: App + ?Sized>(app: &mut A, ui: &mut Ui, dispatch_us: u64) {
     let traced = ui.trace.is_some();
     let t1 = traced.then(std::time::Instant::now);
     ui.tree.resolve_layout();
+    ui.sync_focused_edit();
     let t2 = traced.then(std::time::Instant::now);
     let measure = enter(Phase::Measure);
     app.after_layout(ui);
     drop(measure);
+    if ui.focused_field().is_some() {
+        ui.tree.resolve_layout();
+        ui.sync_focused_edit();
+    }
     // What the app's owners asked of their clocks this turn becomes their handles.
     ui.sched.settle_clocks(ui.now);
     if let (Some(t1), Some(t2), Some(tr)) = (t1, t2, &mut ui.trace) {
